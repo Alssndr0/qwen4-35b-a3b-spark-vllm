@@ -95,7 +95,7 @@ CMD=(docker run -d --name "$NAME" --gpus all --ipc=host ${CPUSET:+--cpuset-cpus 
   /models/Qwen4-35B-A3B-NVFP4 --port 8000 "${ARGS[@]}")
 if [ -n "${DRY_RUN:-}" ]; then printf '%q ' "${CMD[@]}"; echo; exit 0; fi
 mkdir -p models cache
-# The prefill pacing policy (see README, Concurrency). The serve re-reads this file when it changes; edit the copy in
+# The prefill pacing policy (off; see PATCHES.md, Prefill pacing). The serve re-reads this file when it changes; edit the copy in
 # cache/ to change it live. A new copy is written only when cache/ has none.
 [ -f cache/mbx-smooth.json ] || cp files/mbx-smooth.json cache/mbx-smooth.json
 
