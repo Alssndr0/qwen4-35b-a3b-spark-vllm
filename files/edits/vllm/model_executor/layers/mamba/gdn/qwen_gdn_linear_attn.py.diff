@@ -1,0 +1,47 @@
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -29,0 +31,6 @@
++
++# [VP-PFC] VP_PFC=1: the RecoverSSM replay record (per-step scratch written by the
++# verify, read by the commit) lives in a per-layer row-indexed buffer instead of the
++# KV-cache page. The page then matches the non-RecoverSSM GDN page, the attention
++# block stays at --block-size (1344) and prefix hits keep the 1344-token grid.
++_VP_PFC = os.environ.get("VP_PFC", "0") == "1"  # [VP-PFC]
+@@ -735 +742 @@
+-        if rssm:
++        if rssm and not _VP_PFC:  # [VP-PFC] record kept out of the page
+@@ -755 +762 @@
+-        if rssm:
++        if rssm and not _VP_PFC:  # [VP-PFC]
+@@ -1005,0 +1013,23 @@
++        # [VP-PFC] Row-indexed replay record: one row per spec-decode request of the
++        # step (max_num_seqs rows), written by the verify and folded by the commit of
++        # the same step. Same floats as the in-page record, other address only.
++        if _VP_PFC and self.use_gdn_recoverssm:  # [VP-PFC]
++            self.register_buffer(
++                "_vp_pfc_replay",
++                self.conv1d.weight.new_empty(
++                    (
++                        vllm_config.scheduler_config.max_num_seqs,
++                        self.num_v_heads // self.tp_size,
++                        self.num_spec + 1,
++                        self.head_v_dim + self.head_k_dim + 1,
++                    ),
++                    dtype=torch.float32,
++                ),
++                persistent=False,
++            )
++            logger.info_once(
++                "[VP-PFC] GDN RecoverSSM replay record off the KV page: %s per layer",
++                tuple(self._vp_pfc_replay.shape),
++            )
++        else:  # [VP-PFC]
++            self._vp_pfc_replay = None  # [VP-PFC]
+@@ -2309 +2339,4 @@
+-                replay_cache=self_kv_cache[2],
++                replay_cache=(  # [VP-PFC]
++                    self._vp_pfc_replay if _VP_PFC else self_kv_cache[2]
++                ),
++                replay_by_row=_VP_PFC,  # [VP-PFC]

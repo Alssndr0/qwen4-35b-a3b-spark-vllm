@@ -1,0 +1,97 @@
+--- a/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py
++++ b/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -16,0 +18 @@
++import os  # [VP-PFC]
+@@ -32,0 +35,6 @@
++
++# [VP-PFC] VP_PFC=1: replay records are row-indexed scratch owned by each GDN layer
++# (`_vp_pfc_replay`, [max_num_seqs, HV, spec_query_len, V + K + 1] fp32) instead of
++# a tensor in the KV-cache page indexed by the checkpoint block. Row = spec row of
++# the step, the same order in the verify and in the commit that folds it.
++_VP_PFC = os.environ.get("VP_PFC", "0") == "1"  # [VP-PFC]
+@@ -72,0 +81 @@
++    replay_rows,  # [VP-PFC] rows of a row-indexed record buffer
+@@ -80,0 +90 @@
++    REPLAY_BY_ROW: tl.constexpr = False,  # [VP-PFC]
+@@ -113,0 +124,6 @@
++    # [VP-PFC] row mode: the record of spec row pid_b, not of its checkpoint block
++    rec_idx = state_idx
++    rec_ok = pid_b >= 0
++    if REPLAY_BY_ROW:
++        rec_idx = pid_b.to(tl.int64)
++        rec_ok = pid_b < replay_rows
+@@ -115 +131 @@
+-        replay_ptr + state_idx * stride_replay_block + pid_hv * stride_replay_head
++        replay_ptr + rec_idx * stride_replay_block + pid_hv * stride_replay_head
+@@ -168 +184,2 @@
+-        tl.store(rec + offs_v * stride_replay_dim, corr, mask=valid & mask_v)
++        rv = valid & rec_ok  # [VP-PFC]
++        tl.store(rec + offs_v * stride_replay_dim, corr, mask=rv & mask_v)
+@@ -170 +187 @@
+-            tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=valid & mask_k)
++            tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=rv & mask_k)
+@@ -172 +189 @@
+-            tl.store(rec + (V + K) * stride_replay_dim, decay, mask=valid)
++            tl.store(rec + (V + K) * stride_replay_dim, decay, mask=rv)
+@@ -193,0 +211 @@
++    replay_by_row: bool = False,  # [VP-PFC]
+@@ -238,0 +257,2 @@
++    if replay_by_row:  # [VP-PFC] [rows, HV, spec_query_len, V + K + 1]
++        _rec = (replay_cache.shape[0], *_rec[1:])
+@@ -318,0 +339 @@
++        replay_cache.shape[0],  # [VP-PFC]
+@@ -326,0 +348 @@
++        REPLAY_BY_ROW=replay_by_row,  # [VP-PFC]
+@@ -353,0 +376 @@
++    replay_rows,  # [VP-PFC]
+@@ -359,0 +383 @@
++    REPLAY_BY_ROW: tl.constexpr = False,  # [VP-PFC]
+@@ -395 +419,6 @@
+-    rec_base = replay_ptr + src * rbs + pid_h * stride_replay_head
++    rec_idx = src
++    if REPLAY_BY_ROW:  # [VP-PFC] the verify wrote this spec row's record by row
++        if pid_b >= replay_rows:
++            return
++        rec_idx = pid_b.to(tl.int64)
++    rec_base = replay_ptr + rec_idx * rbs + pid_h * stride_replay_head
+@@ -442,0 +472 @@
++    replay_by_row: bool = False  # [VP-PFC]
+@@ -453,0 +484 @@
++        replay_by_row: bool = False,  # [VP-PFC]
+@@ -474,0 +506,3 @@
++        if replay_by_row:  # [VP-PFC] row-indexed records, one row per spec row
++            _rec = (replays[0].shape[0], *_rec[1:])
++            _require(_rec[0] >= max_num_reqs, "row replay buffer is short")
+@@ -527,0 +562 @@
++            replay_by_row,  # [VP-PFC]
+@@ -536,2 +571,17 @@
+-        if any(len(layer.kv_cache) != 3 for layer in layers):
+-            raise ValueError("GDN RecoverSSM pages must contain conv, state and replay")
++        by_row = _VP_PFC  # [VP-PFC]
++        if by_row:  # [VP-PFC] pages hold conv and state; records are layer scratch
++            if any(
++                len(layer.kv_cache) != 2
++                or getattr(layer, "_vp_pfc_replay", None) is None
++                for layer in layers
++            ):
++                raise ValueError(
++                    "[VP-PFC] GDN RecoverSSM needs 2-state pages and row replay buffers"
++                )
++            replays = [layer._vp_pfc_replay for layer in layers]
++        else:
++            if any(len(layer.kv_cache) != 3 for layer in layers):
++                raise ValueError(
++                    "GDN RecoverSSM pages must contain conv, state and replay"
++                )
++            replays = [layer.kv_cache[2] for layer in layers]
+@@ -541 +591 @@
+-            [layer.kv_cache[2] for layer in layers],
++            replays,  # [VP-PFC]
+@@ -544,0 +595 @@
++            replay_by_row=by_row,  # [VP-PFC]
+@@ -683,0 +735 @@
++            rr.shape[0],  # [VP-PFC] replay_rows
+@@ -696,0 +749 @@
++                REPLAY_BY_ROW=self.replay_by_row,  # [VP-PFC]

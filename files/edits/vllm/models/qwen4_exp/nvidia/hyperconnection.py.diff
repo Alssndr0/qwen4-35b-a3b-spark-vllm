@@ -1,0 +1,46 @@
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/models/qwen4_exp/nvidia/hyperconnection.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -34,0 +36,34 @@
++
++import os as _os
++
++import triton as _triton
++
++from vllm.logger import init_logger as _init_logger
++
++_vp_log = _init_logger("vllm.vp_hcmix")
++
++
++def _vp_hcmix_conf():
++    raw = _os.environ.get("VP_HCMIX", "")
++    if not raw:
++        return None
++    v = [int(x) for x in raw.split(",")]
++    if len(v) == 1:
++        v += [64, 128, 32, 4, 4]
++    assert len(v) == 6, "VP_HCMIX=min[,bm,bn,bk,warps,stages]"
++    _vp_log.info("vp_hcmix: fused hc up + gate mix on sm12x from %d tokens, launch %s", v[0], v[1:])
++    return tuple(v)
++
++
++_VP_HCMIX = _vp_hcmix_conf()
++
++
++def _vp_hcmix(lowrank, xn, w_up):
++    from .ops import hc as _hc
++    _, bm, bn, bk, warps, stages = _VP_HCMIX
++    hidden = xn.shape[1] // 4
++    out = xn.new_empty(xn.shape[0], hidden)
++    _hc._hc_up_gate_mix_triton_kernel[(_triton.cdiv(xn.shape[0], bm) * (xn.shape[1] // bn),)](
++        lowrank, w_up, xn, out, xn.shape[0], *lowrank.stride(), *w_up.stride(), *xn.stride(), hidden,
++        lowrank.shape[1], 4, bm, bn, bk, num_warps=warps, num_stages=stages)
++    return out
+@@ -229,0 +265,6 @@
++        # vp-hcmix-v1 (qwen4-35b-spark, DECISIONS HM1): sm12x (GB10) also takes the fused Triton up + gate mix for
++        # prefill batches; launch and threshold from VP_HCMIX ("min,bm,bn,bk,warps,stages", default their sm90 launch).
++        if not lora and _VP_HCMIX is not None and self._use_hc_up_gate_mix_triton \
++                and current_platform.is_device_capability_family(120) and num_tokens >= _VP_HCMIX[0]:
++            return _vp_hcmix(lowrank, xn, w_up)
++

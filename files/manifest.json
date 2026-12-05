@@ -1,0 +1,85 @@
+{
+ "image": "myllmbox/qwen4-35b-a3b-vllm:v1@sha256:0ce8fa44f839e35f36d061eac777957f6a6a112efb13aace53304572237e6b34",
+ "base": "/usr/local/lib/python3.14/dist-packages/",
+ "files": [
+  {
+   "path": "vllm/v1/worker/gpu/model_runner.py",
+   "kind": "edit",
+   "in": "cd497b5435cd4ef5641783b0df4d59911523cc6defa81d1d970ca5566db0e1d8",
+   "out": "3f65b4af6c913fb3d97e6254a888dbcae5ec71453a80c5d888d422d3bedfe070",
+   "diff": "files/edits/vllm/v1/worker/gpu/model_runner.py.diff"
+  },
+  {
+   "path": "vllm/campaign_vp_w8.py",
+   "kind": "new",
+   "out": "ba59ff72662ffbbb9f717f0d6dc0e76e93053eb3cbcab78d9843e6465a2bae02",
+   "file": "files/modules/vllm/campaign_vp_w8.py"
+  },
+  {
+   "path": "vllm/campaign_w8_gemv.py",
+   "kind": "new",
+   "out": "34d1f1fecfd9e76dbb73df6244b77b5fcd55a6c362c8d7fae69e7d90db1180b7",
+   "file": "files/modules/vllm/campaign_w8_gemv.py"
+  },
+  {
+   "path": "vllm/v1/worker/gpu/spec_decode/dflash/utils.py",
+   "kind": "edit",
+   "in": "5d5a510913152f7ecc836b1b7ce2b39dbf9d6d82a3597bbcb45ec3b0a520da7b",
+   "out": "5e253656c3ac767cf44688b5e12eb26bf4338c3cd5f2e92ac87e33a77f06914b",
+   "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/dflash/utils.py.diff"
+  },
+  {
+   "path": "vllm/model_executor/models/qwen3_dflash2.py",
+   "kind": "edit",
+   "in": "6534c8cd9494c80832c44395e20f3c7766a496263efc6845ecd387a961f193c0",
+   "out": "0850de73f92f3b6da9bea74bd20e4a3473dcfad57c0728f21acd823b0f29ef94",
+   "diff": "files/edits/vllm/model_executor/models/qwen3_dflash2.py.diff"
+  },
+  {
+   "path": "vllm/campaign_vp_hot.py",
+   "kind": "new",
+   "out": "22939eb6b57d2f80d6cd4915948d2464e0f52e6229e586e0daa9d7827934309a",
+   "file": "files/modules/vllm/campaign_vp_hot.py"
+  },
+  {
+   "path": "vllm/models/qwen4_exp/nvidia/model.py",
+   "kind": "edit",
+   "in": "9b5f3022997ee488afe10ac8899c06336b577c82ee381e5091608c05be664bcc",
+   "out": "a6c704318afa7fef868ff4752e9a6d22f3d2f97c8ae441da3fe05c0a8f4015d0",
+   "diff": "files/edits/vllm/models/qwen4_exp/nvidia/model.py.diff"
+  },
+  {
+   "path": "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
+   "kind": "edit",
+   "in": "886655bce8b7ac967cb4665c727c6aac5bb40327dfdcfab8bb58dd4fd9af6f3b",
+   "out": "9da0b41be14a1609936f3fb18cec9dd9eba7e092c401d5d22f3a5ff37cfc3220",
+   "diff": "files/edits/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py.diff"
+  },
+  {
+   "path": "vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py",
+   "kind": "edit",
+   "in": "b1886fd0bcbd41187a2ad243790774ef03b4d7b106e403f2ba2e73017c92619f",
+   "out": "94b2c3b6e5bd10e399a608d406ffe4aa627829d73c5d5c442f029af32fde42fc",
+   "diff": "files/edits/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py.diff"
+  },
+  {
+   "path": "mbx_sched.py",
+   "kind": "new",
+   "out": "30894f06b0aa8e7f8c00c53dca5c3cbebc91b23d14cdc36489b860791cb295b0",
+   "file": "files/modules/mbx_sched.py"
+  },
+  {
+   "path": "mbx_sidecar.py",
+   "kind": "new",
+   "out": "414cfd35ab0fb82547f45bfd4fb0aa29adf84114846ed8cc6d9c6b8cc6bb1dec",
+   "file": "files/modules/mbx_sidecar.py"
+  },
+  {
+   "path": "vllm/models/qwen4_exp/nvidia/hyperconnection.py",
+   "kind": "edit",
+   "in": "32927826670ec210d6fd2c8ed055067cf47b705436ec13109ed238313a217ac9",
+   "out": "3293ba4cd02c1343f9a72e7ff2b52c0beda77e5dccc6e9051754f0a352d1425c",
+   "diff": "files/edits/vllm/models/qwen4_exp/nvidia/hyperconnection.py.diff"
+  }
+ ]
+}

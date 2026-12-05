@@ -1,0 +1,12 @@
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -0,0 +1,2 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/model_executor/models/qwen3_dflash2.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified by the qwen4-35b-spark campaign (VP5h): compute_candidates on the hot-vocab head when attached.
+@@ -570,0 +573,6 @@
++        hot = getattr(self, "_vp_hot_head", None)  # campaign VP5h: candidates from the hot rows only
++        if hot is not None:
++            ids, values = self.candidate_logits_processor.get_top_k_tokens(
++                hot, hidden_states, self.model.candidate_selector.top_k
++            )
++            return self._vp_hot_ids[ids], values

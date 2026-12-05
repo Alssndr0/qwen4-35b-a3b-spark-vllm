@@ -1,0 +1,10 @@
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -0,0 +1,2 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/worker/gpu/spec_decode/dflash/utils.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified by the qwen4-35b-spark campaign (VP5h): VP_DRAFT_HOT hook after the drafter's head copy.
+@@ -77,0 +80,4 @@
++        _vp_hot = __import__("os").environ.get("VP_DRAFT_HOT", "")  # campaign VP5h (qwen4-35b-spark): hot-vocab draft head
++        if _vp_hot:
++            from vllm.campaign_vp_hot import attach_hot_head
++            attach_hot_head(dflash_model, target_lm_head, _vp_hot, _mbx_q if _mbx_q in ("nvfp4", "fp8") else None)

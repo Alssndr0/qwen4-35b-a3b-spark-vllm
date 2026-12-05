@@ -1,0 +1,28 @@
+qwen4-35b-a3b-spark-vllm
+Serving scripts and engine changes for Qwen4-35B-A3B on one DGX Spark, on vLLM. This repository does not contain model
+weights, and it does not contain the vLLM image or copies of its files.
+
+Models (downloaded by run.sh from Hugging Face at pinned revisions, not redistributed here):
+- Qwen4-35B-A3B by the Qwen team.
+- RadixArk/Qwen4-35B-A3B-NVFP4 by RadixArk, licensed under Apache 2.0 according to its model card.
+- RadixArk/Qwen4-35B-A3B-Dflash2 by RadixArk. Its model card states no license at the pinned revision; check the
+  repository's terms before use.
+
+The engine is the public image myllmbox/qwen4-35b-a3b-vllm:v1 (pinned by digest in run.sh), pulled from Docker Hub by
+run.sh: vLLM (https://github.com/vllm-project/vllm, Apache 2.0) at commit f247de72b with the changes described by its
+publishers in https://github.com/myllmbox/qwen4-35B-A3B-recipe. This repository changes that image's files only at
+container start, inside the container: files/edits/ holds unified diffs without context lines (our added lines and the
+few original lines they replace) and files/modules/ holds new files of ours. files/apply.py checks the sha256 of
+every file before and after. Each changed or new file starts with a one-line notice naming this repository.
+
+mbx_sched.py, mbx_sidecar.py (files/modules/) and the matching hooks are a port of the layer-sliced prefill in
+https://github.com/Alssndr0/qwen38-flash-coder (Apache 2.0), by the same author as this repository.
+
+bench/speedcard.py is a Python port of the Decode bench of sparkDash (https://github.com/MiaAI-Lab/sparkDash),
+Copyright 2026 Mia's AI Lab, licensed under Apache 2.0. bench/sparkdash_prompts.json holds prompts copied from
+sparkDash's src/shared/llmPrompts.js at commit e6bf136.
+
+files/data/hot49152_mix.pt (a list of token ids) was built from token frequencies of model replies in coding-agent
+traces, open-source Python libraries and Rust sources. It contains no text.
+
+This project is not affiliated with Qwen, RadixArk, myllmbox, the vLLM project or sparkDash.

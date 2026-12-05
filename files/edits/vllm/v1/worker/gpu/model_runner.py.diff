@@ -1,0 +1,11 @@
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/worker/gpu/model_runner.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -1,0 +3 @@
++# Modified by the qwen4-35b-spark campaign (VP2): hook for campaign_vp_w8.convert_target after the drafter loads.
+@@ -471,0 +474,4 @@
++            # campaign VP2 (qwen4-35b-spark): INT8 W8A16 target dense layers / LM head, after the drafter's head copy
++            if any(__import__("os").environ.get(k, "0") not in ("", "0") for k in ("VP_W8_DENSE", "VP_W8_LMHEAD", "VP_W8_HC", "VP_W8_DRAFT")):
++                from vllm.campaign_vp_w8 import convert_target
++                convert_target(self.model, drafter=getattr(self.speculator, "model", None))

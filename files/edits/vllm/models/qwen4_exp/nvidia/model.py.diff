@@ -1,0 +1,150 @@
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -0,0 +1,2 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/models/qwen4_exp/nvidia/model.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified by the qwen4-35b-spark campaign (VP-SL): layer-sliced prefill hook, lines marked [VP-SL].
+@@ -4,0 +7 @@
++import os  # [VP-PFC]
+@@ -12,0 +16,5 @@
++
++# [VP-PFC] VP_PFC=1 keeps the GDN RecoverSSM replay record out of the KV-cache page
++# (row-indexed scratch in the layer, see qwen_gdn_linear_attn.py), so the Mamba page
++# fits the 1344-token attention page again and prefix hits stay on the 1344 grid.
++_VP_PFC = os.environ.get("VP_PFC", "0") == "1"  # [VP-PFC]
+@@ -106,0 +115,34 @@
++# [VP-SL] layer-sliced prefill (patches/vp-slice-v1/mbx_sidecar.py, ported from the qwen38-flash-coder kit): with
++# MBX_SIDECAR=1 the worker runs a newcomer's prompt chunk a few decoder layers per engine step while other requests
++# decode. Off (MBX_SIDECAR unset) this module behaves exactly as their file.
++_MBX_SLICE = None
++if __import__("os").environ.get("MBX_SIDECAR", "0") == "1":
++    try:
++        import mbx_sidecar as _mbx_sidecar
++
++        _mbx_sidecar.install()
++        _MBX_SLICE = _mbx_sidecar.SLICE
++    except Exception as _e:  # the serve still works without it
++        from vllm.logger import init_logger as _vpsl_init_logger
++
++        _vpsl_init_logger(__name__).warning("[VP-SL] mbx_sidecar not installed: %s", _e)
++
++
++
++def _vpsl_clone(x):  # [VP-SL] deep-copy the tensors of a pending HC block output kept between slices
++    if x is None:
++        return None
++    if isinstance(x, torch.Tensor):
++        return x.clone()
++    if isinstance(x, tuple) and hasattr(x, "_fields"):
++        return type(x)(*(_vpsl_clone(v) for v in x))
++    if isinstance(x, (tuple, list)):
++        return type(x)(_vpsl_clone(v) for v in x)
++    import dataclasses
++
++    if dataclasses.is_dataclass(x):
++        return dataclasses.replace(
++            x, **{f.name: _vpsl_clone(getattr(x, f.name)) for f in dataclasses.fields(x) if f.init}
++        )
++    raise TypeError(f"[VP-SL] cannot stash a pending block output of type {type(x).__name__}")
++
+@@ -639,0 +682,4 @@
++        if _MBX_SLICE is not None and _MBX_SLICE["on"]:  # [VP-SL]
++            return self._forward_slice(
++                input_ids, positions, inputs_embeds, query_start_loc, ngram_context, deepstack_input_embeds
++            )
+@@ -767,0 +814,88 @@
++        return sample_hidden_states
++
++    def _forward_slice(  # [VP-SL] whole method
++        self,
++        input_ids: torch.Tensor | None,
++        positions: torch.Tensor,
++        inputs_embeds: torch.Tensor | None,
++        query_start_loc: torch.Tensor | None,
++        ngram_context: torch.Tensor | None,
++        deepstack_input_embeds: IntermediateTensors | None,
++    ):
++        """[VP-SL] One slice of a layer-sliced prefill: layers [lo, hi) of the synthetic prefill batch the sidecar
++        built. The HC carry (hidden states, pending block output, pending injection) and the DFlash taps (MBX 61:
++        each tapped layer's HC-mixed attention input) stay in the stash between slices; the last slice runs the final
++        mixer and returns what forward() returns. Earlier slices return zeros of the right shapes, which the sidecar
++        discards. Every layer runs once per chunk with the same kernels and inputs as forward(): exact by
++        construction. The served class is the VL wrapper, so the runner passes inputs_embeds (text: the same embedding
++        lookup) plus input_ids (PLE needs them): used exactly as forward() uses them. Single GPU only (no PP, no HC/MoE
++        sequence parallelism)."""
++        assert not self.use_hc_sequence_parallel, "[VP-SL] sliced prefill: no HC sequence parallelism"
++        assert get_pp_group().is_first_rank and get_pp_group().is_last_rank, "[VP-SL] sliced prefill: no PP"
++        assert input_ids is not None, "[VP-SL] sliced prefill needs input_ids"
++        sl = _MBX_SLICE
++        lo, hi, st = int(sl["lo"]), int(sl["hi"]), sl["stash"]
++        n_layers = self.end_layer
++        taps = self.aux_hidden_state_layers
++        if lo == 0:
++            hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
++            # as forward(): cat (not repeat) for the HC expansion
++            hidden_states = torch.cat([hidden_states] * self.config.hc_count, dim=-1)
++            block_output = injection = None
++            st["aux"] = {}
++        else:
++            hidden_states, block_output, injection = st["h"], st["bo"], st["inj"]
++        self._start_layer_ple_prefetch(self.layers[lo], input_ids, query_start_loc, ngram_context)
++        last_layer = None
++        for layer_idx in range(lo, hi):
++            layer = self.layers[layer_idx]
++            last_layer = layer
++            if layer_idx + 1 < hi:
++                self._start_layer_ple_prefetch(self.layers[layer_idx + 1], input_ids, query_start_loc, ngram_context)
++            tap: list | None = [] if layer_idx in taps else None
++            hidden_states, block_output, injection = layer(
++                hidden_states=hidden_states,
++                prev_block_output=block_output,
++                prev_injection=injection,
++                positions=positions,
++                input_ids=input_ids,
++                query_start_loc=query_start_loc,
++                ngram_context=ngram_context,
++                aux_out=tap,
++            )
++            if tap:
++                st["aux"][layer_idx] = tap[0]  # already a clone (decoder layer, MBX 61)
++            if deepstack_input_embeds is not None and layer_idx < len(deepstack_input_embeds):
++                # as forward(): deepstack terminates the delayed combine (none on this checkpoint:
++                # deepstack_visual_indexes is empty, so the VL wrapper passes None)
++                deepstack_embed = deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
++                deepstack_embed = (
++                    deepstack_embed.unsqueeze(-2)
++                    .expand(*deepstack_embed.shape[:-1], self.config.hc_count, self.config.hidden_size)
++                    .flatten(-2)
++                )
++                hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
++                block_output = None
++                injection = None
++                hidden_states = hidden_states + deepstack_embed
++        del last_layer
++        if hi < n_layers:
++            st["h"] = hidden_states.clone()
++            st["bo"] = _vpsl_clone(block_output)
++            st["inj"] = injection.clone() if injection is not None else None
++            dummy = torch.zeros(
++                positions.shape[-1], self.config.hidden_size, dtype=hidden_states.dtype, device=hidden_states.device
++            )
++            if taps:
++                return dummy, [dummy] * len(taps)
++            return dummy
++        final_mixer = self.hyper_connection_mixer
++        assert final_mixer is not None
++        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(hidden_states, block_output, injection)
++        if self._mtp_hidden_buffer is not None:
++            self._mtp_hidden_buffer[: multi_hidden.shape[0]].copy_(multi_hidden)
++        aux = [st["aux"][k] for k in sorted(st["aux"])]
++        st["h"] = st["bo"] = st["inj"] = None
++        st["aux"] = {}
++        if aux:  # forward() returns the taps in layer order, which sorted() reproduces
++            return sample_hidden_states, aux
+@@ -967 +1101 @@
+-        if rssm:  # replay record, fp32
++        if rssm and not _VP_PFC:  # replay record, fp32  # [VP-PFC]
+@@ -997,2 +1131,2 @@
+-        if cls._uses_gdn_recoverssm(
+-            vllm_config
++        if (
++            cls._uses_gdn_recoverssm(vllm_config) and not _VP_PFC  # [VP-PFC]
