@@ -111,6 +111,11 @@ unfused path at every launch tested); the INT8 launch tables (the same INT8 valu
 (greedy outputs with forced slicing diverge from the unsliced serve no earlier than two unsliced runs diverge from each
 other: this vLLM build is not run-to-run deterministic).
 
+**Same math, other rounding:** RecoverSSM replay verification (`--use-replayssm`) recomputes the linear-attention
+state of the accepted tokens from its fp32 record instead of keeping one stored state per drafted position. On its
+own, its next-token drift against the model card's settings was 0.0220 per token (their recipe 0.0217; two boots of
+the model card's settings 0.0220).
+
 **Draft side; the target's distribution stays exact:** the INT8 drafter layers and the pruned draft vocabulary change
 only what is proposed. Every drafted token is still accepted or rejected against the target's own distribution.
 
