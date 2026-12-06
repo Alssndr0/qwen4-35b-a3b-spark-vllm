@@ -1,0 +1,12 @@
+--- a/vllm/v1/attention/backends/gdn_recoverssm.py
++++ b/vllm/v1/attention/backends/gdn_recoverssm.py
+@@ -0,0 +1,2 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/attention/backends/gdn_recoverssm.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified for campaign 2 (VP-CV1): the spec rows (CPU) stashed on the metadata.
+@@ -175 +177 @@
+-        return GDNRecoverSSMMetadata(
++        md = GDNRecoverSSMMetadata(
+@@ -179,0 +182,3 @@
++        # [VP-CV1] the spec rows in batch order (CPU), for the model state's request bookkeeping
++        md.vp_cv1_rows = rows if commit is not None else None
++        return md

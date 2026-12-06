@@ -31,6 +31,7 @@ logger = init_logger("vllm." + __name__)
 SLICE = {"on": False, "lo": 0, "hi": 0, "stash": None}
 _ORIG_SAMPLE = None
 _installed = False
+_BCF = None
 
 
 def install() -> None:
@@ -40,6 +41,12 @@ def install() -> None:
         return
     _installed = True
     import vllm.v1.worker.gpu.model_runner as mr
+    global _BCF
+    try:
+        import vllm.vp_bcfree as _bcf_mod
+        _BCF = _bcf_mod if hasattr(_bcf_mod, "set_paused") else None
+    except ImportError:
+        _BCF = None
 
     orig_exec = mr.GPUModelRunner.execute_model
     orig_sample = mr.GPUModelRunner.sample_tokens
@@ -68,6 +75,8 @@ def install() -> None:
             return orig_exec(self, scheduler_output, *a, **k)
         sc = _sidecar(self)
         sc.receive(scheduler_output)
+        if _BCF is not None:  # bcf-v3: a step that carries a slice keeps the depth controller's sync (DECISIONS E9)
+            _BCF.set_paused(sc.cur is not None)
         out = orig_exec(self, scheduler_output, *a, **k)
         if scheduler_output.total_num_scheduled_tokens == 0 and sc.cur is not None:
             # nothing else in this step (no sample_tokens call follows): run the slice now

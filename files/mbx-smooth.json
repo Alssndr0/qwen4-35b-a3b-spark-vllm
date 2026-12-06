@@ -1,1 +1,1 @@
-{"mode":"off"}
+{"mode":"slice","gap_ms":220,"gap_ms_busy":260,"gap_ms_late":320,"late_s":4,"idle_ms":600,"min_tokens":17,"la":0.81,"lb":0.00445}

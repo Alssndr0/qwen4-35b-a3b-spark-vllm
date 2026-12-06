@@ -1,0 +1,9 @@
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/worker/gpu/spec_decode/speculator.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -87,0 +89,4 @@
++if _mbx_depth is not None and __import__("os").environ.get("VP_BCFREE", "0") != "0":  # VP-BCF
++    from vllm.vp_bcfree import install as _vp_bcfree_install
++    _vp_bcfree_install()
++

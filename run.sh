@@ -50,9 +50,17 @@ ENVS=(
   -e VP_PFC=1
   -e MBX_SIDECAR=1
   -e MBX_SMOOTH_FILE=/cache/mbx-smooth.json
-  -e 'VP_W8_DRAFT=\.(mlp\.(gate_up_proj|down_proj)|self_attn\.(qkv_proj|o_proj))$'
-  -e VP_W8_DRAFT_MAXM=16
+  -e 'VP_W8_DRAFT=\.(fc|mlp\.(gate_up_proj|down_proj)|self_attn\.(qkv_proj|o_proj))$'
+  -e VP_W8_DRAFT_MAXM=128
   -e VP_HCMIX=512,32,256,32,4,3
+  -e 'VP_DA1B=1:3,16,16,32,4,1;2:3,16,16,32,4,1;4:3,16,8,32,4,1;8:3,64,4,32,4,2;12:2,32,1,64,4,2;64:2,32,1,64,4,2'
+  -e VP_CV1=1
+  -e VP_HD1=1
+  -e 'VP_HD1_TABLE=16:8,256,4,1,32,4;32:8,256,8,1,16,4;64:4,256,8,0,32,4'
+  -e VP_HD1_MAXM=64
+  -e VP_GV3=4
+  -e 'VP_W8_MID_EXTRA=24:256x8192=gemm,16,32,256,4,4|2048x2048=wide,32,512,4,2|2048x6144=wide,32,256,8,3|2560x2048=wide,32,512,8,2;48:256x8192=gemm,16,32,256,4,4|2048x2048=wide,64,256,8,3|2048x6144=wide,64,256,8,3|2560x2048=wide,32,128,8,3'
+  -e VP_BCFREE=verify
 )
 ARGS=(
   --served-model-name qwen4-35b-a3b
@@ -74,7 +82,7 @@ ARGS=(
   --enable-auto-tool-choice
   --tool-call-parser qwen4
   --reasoning-parser qwen4
-  --speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7,"rejection_sample_method":"block","draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16"}'
+  --speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7,"rejection_sample_method":"block","draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16","attention_backend":"TRITON_ATTN"}'
   --use-replayssm
   --scheduler-cls mbx_sched.SmoothScheduler
 )

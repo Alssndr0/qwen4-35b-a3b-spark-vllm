@@ -1,0 +1,15 @@
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -0,0 +1,2 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/worker/gpu/model_states/mamba_hybrid.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified for campaign 2 (VP-CV1): input_batch to RecoverSSMState.record_step, remove_request hook.
+@@ -133,0 +136,5 @@
++
++    def remove_request(self, req_id: str) -> None:  # [VP-CV1]
++        super().remove_request(req_id)
++        if self.recoverssm is not None:
++            self.recoverssm.cv1_drop(req_id)
+@@ -364 +371,2 @@
+-                attn_metadata, attn_groups, for_capture=for_capture
++                attn_metadata, attn_groups, for_capture=for_capture,
++                input_batch=input_batch,  # [VP-CV1]

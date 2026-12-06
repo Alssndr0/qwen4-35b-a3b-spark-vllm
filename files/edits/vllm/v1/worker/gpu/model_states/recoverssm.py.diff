@@ -1,0 +1,85 @@
+--- a/vllm/v1/worker/gpu/model_states/recoverssm.py
++++ b/vllm/v1/worker/gpu/model_states/recoverssm.py
+@@ -0,0 +1,2 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/worker/gpu/model_states/recoverssm.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified for campaign 2 (VP-CV1): commit-in-verify request bookkeeping (v2: GDN commit contexts only).
+@@ -3,0 +6 @@
++import os  # [VP-CV1]
+@@ -17,0 +21,7 @@
++        # [VP-CV1] commit-in-verify bookkeeping (recoverssm_gdn.py): request id -> spec row of the last commit step
++        # (requests whose deferred fold is pending), this step's map, and the commit contexts that hold the records.
++        self._cv1 = os.environ.get("VP_PFC", "0") == "1" and os.environ.get("VP_CV1", "0") == "1"
++        self._cv1_prev: dict[str, int] = {}
++        self._cv1_cur: dict[str, int] = {}
++        self._cv1_ctxs: tuple = ()
++        self._cv1_keep: list = []  # pinned host tensors of in-flight copies
+@@ -22,0 +33,48 @@
++        self._cv1_prev, self._cv1_cur, self._cv1_ctxs = {}, {}, ()  # [VP-CV1]
++
++    def cv1_drop(self, req_id: str) -> None:  # [VP-CV1] finished or preempted: no fold needed
++        self._cv1_prev.pop(req_id, None)
++
++    def _cv1_record(self, step, input_batch) -> None:  # [VP-CV1]
++        from vllm.model_executor.layers.mamba.gdn.recoverssm_gdn import cv1_globals
++
++        prev, self._cv1_prev = self._cv1_prev, {}
++        rows = None
++        for md in step:
++            rows = getattr(md, "vp_cv1_rows", None)
++            if rows is not None:
++                break
++        cur: dict[str, int] = {}
++        if rows is not None and input_batch is not None:
++            req_ids = input_batch.req_ids
++            for i, r in enumerate(rows.tolist()):
++                cur[req_ids[r]] = i
++        self._cv1_cur = cur
++        self._cv1_keep = []
++        if not prev:
++            return
++        dev = None
++        for md in step:
++            ctx = getattr(md, "recoverssm_context", None)
++            if ctx is not None and hasattr(ctx, "cv1_flush"):  # GDN contexts only (PLE has its own)
++                dev = ctx.checkpoints[0].device
++                break
++        if dev is None and self._cv1_ctxs:
++            dev = self._cv1_ctxs[0].checkpoints[0].device
++        if dev is None:
++            return
++        # pending requests that are not spec rows now: fold their records before the forward
++        flush = [row for rid, row in prev.items() if rid not in cur]
++        if flush and self._cv1_ctxs:
++            h = torch.tensor(flush, dtype=torch.int32).pin_memory()
++            self._cv1_keep.append(h)
++            rows_t = h.to(dev, non_blocking=True)
++            for ctx in self._cv1_ctxs:
++                ctx.cv1_flush(rows_t)
++        if cur:
++            vals = [prev.get(rid, -1) for rid in cur]
++            if any(v >= 0 for v in vals):
++                _, prev_row = cv1_globals(dev, 0)
++                h = torch.tensor(vals, dtype=torch.int32).pin_memory()
++                self._cv1_keep.append(h)
++                prev_row[: len(vals)].copy_(h, non_blocking=True)
+@@ -29,0 +88 @@
++        input_batch: Any = None,  # [VP-CV1]
+@@ -41,0 +101,2 @@
++        if self._cv1:  # [VP-CV1]
++            self._cv1_record(self._step, input_batch)
+@@ -55,0 +117 @@
++        cv1_ctxs = []  # [VP-CV1]
+@@ -56,0 +119,3 @@
++            if (self._cv1 and getattr(metadata, "recoverssm_commit", None) is not None
++                    and hasattr(metadata.recoverssm_context, "cv1_flush")):  # GDN only: PLE conv commits stay as is
++                cv1_ctxs.append(metadata.recoverssm_context)
+@@ -72,0 +138,9 @@
++        if self._cv1 and cv1_ctxs:  # [VP-CV1] next step reads this parity as the previous one
++            from vllm.model_executor.layers.mamba.gdn.recoverssm_gdn import cv1_globals
++
++            par, prev_row = cv1_globals(cv1_ctxs[0].checkpoints[0].device, 0)
++            par.bitwise_xor_(1)
++            prev_row.fill_(-1)
++            self._cv1_prev = self._cv1_cur
++            self._cv1_cur = {}
++            self._cv1_ctxs = tuple(cv1_ctxs)

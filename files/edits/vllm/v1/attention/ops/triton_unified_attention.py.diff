@@ -1,0 +1,117 @@
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/attention/ops/triton_unified_attention.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -38,0 +40,30 @@
++
++# [VP-DA1B] (campaign 2, DECISIONS DA1b): launch table for causal sliding-window batches of 2..8 query tokens per
++# sequence (the DFlash2 drafter's 8-row query block under speculative-config attention_backend TRITON_ATTN). Env
++# VP_DA1B="maxb:mode,bm,segs,tile,warps,stages;..." picks per batch size (sequences): mode 3 = split-KV with its
++# segments laid over the window plus the block's 7-token lookback (not the whole sequence), mode 2 = the 2D kernel;
++# bm = BLOCK_M (64 = one query block per sequence and KV head for 8 tokens x 8 query heads per KV head). Batches above
++# the last maxb, every other shape and an unset env keep vLLM's launch.
++import os as _vp_os
++
++
++def _vp_da1b_parse(spec):
++    table = []
++    for part in (spec or "").split(";"):
++        part = part.strip()
++        if part:
++            maxb, cfg = part.split(":")
++            table.append((int(maxb), tuple(int(x) for x in cfg.split(","))))
++    return sorted(table)
++
++
++VP_DA1B_TABLE = _vp_da1b_parse(_vp_os.environ.get("VP_DA1B", ""))
++if VP_DA1B_TABLE:
++    logger.info("[VP-DA1B] drafter attention launch table %s", VP_DA1B_TABLE)
++
++
++def _vp_da1b_pick(num_seqs):
++    for maxb, cfg in VP_DA1B_TABLE:
++        if num_seqs <= maxb:
++            return cfg
++    return None
+@@ -413,0 +445,2 @@
++    # [VP-DA1B] extra lookback of the window segment layout (MAX_3D_QUERY_LEN - 1 for multi-token blocks).
++    SEG_WINDOW_EXTRA: tl.constexpr = 0,
+@@ -462 +495,5 @@
+-            seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
++            seq_len,
++            NUM_SEGMENTS_PER_SEQ,
++            SLIDING_WINDOW + SEG_WINDOW_EXTRA,
++            TILE_SIZE,
++            WINDOW_SEGMENTS,
+@@ -1417,0 +1455,63 @@
++    # [VP-DA1B] drafter-shaped batches: launch from VP_DA1B_TABLE (see the top of the file).
++    vp_seg_extra = 0
++    if (
++        VP_DA1B_TABLE
++        and 1 < max_seqlen_q <= MAX_3D_QUERY_LEN
++        and use_causal
++        and not use_per_seq_causal
++        and not use_mm_prefix
++        and not use_rswa
++        and chunk_lookback < 0
++        and sliding_window_val > 0
++        and not use_alibi_slopes
++        and not use_qq_bias
++        and sinks is None
++        and not (softcap is not None and softcap > 0)
++        and not use_td
++        and not is_batch_invariant
++        and kv_quant_mode == KVQuantMode.NONE
++        and q.element_size() == 2
++        and k.element_size() == 2
++        and output_scale is None
++    ):
++        vp = _vp_da1b_pick(num_seqs)
++        if vp is not None:
++            vp_mode, vp_bm, vp_segs, vp_tile, vp_warps, vp_stages = vp
++            vp_ok = vp_bm % num_queries_per_kv == 0 and vp_bm >= num_queries_per_kv
++            vp_rows = 0
++            if vp_ok and vp_mode == 3:
++                vp_ok = (
++                    softmax_segm_output is not None
++                    and softmax_segm_max is not None
++                    and softmax_segm_expsum is not None
++                    and num_par_softmax_segments is not None
++                )
++                if vp_ok:
++                    vp_rows = (
++                        softmax_segm_max.shape[0] * softmax_segm_max.shape[2] // vp_segs
++                    )
++                    vp_ok = vp_rows >= q.shape[0]
++            if vp_ok:
++                BLOCK_M = vp_bm
++                BLOCK_Q = BLOCK_M // num_queries_per_kv
++                total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
++                launch_num_warps, launch_num_stages = vp_warps, vp_stages
++                if vp_mode == 3:
++                    use_3d = True
++                    if vp_segs != softmax_segm_max.shape[2]:
++                        softmax_segm_output = softmax_segm_output.view(-1)[
++                            : vp_rows * num_query_heads * vp_segs * head_size_padded
++                        ].view(vp_rows, num_query_heads, vp_segs, head_size_padded)
++                        softmax_segm_max = softmax_segm_max.view(-1)[
++                            : vp_rows * num_query_heads * vp_segs
++                        ].view(vp_rows, num_query_heads, vp_segs)
++                        softmax_segm_expsum = softmax_segm_expsum.view(-1)[
++                            : vp_rows * num_query_heads * vp_segs
++                        ].view(vp_rows, num_query_heads, vp_segs)
++                    num_par_softmax_segments = vp_segs
++                    TILE_SIZE_DECODE = vp_tile
++                    vp_seg_extra = MAX_3D_QUERY_LEN - 1
++                else:
++                    use_3d = False
++                    TILE_SIZE_PREFILL = vp_tile
++
+@@ -1426 +1526 @@
+-        and max_seqlen_q == 1
++        and (max_seqlen_q == 1 or vp_seg_extra > 0)
+@@ -1553,0 +1654 @@
++        SEG_WINDOW_EXTRA=vp_seg_extra,
+@@ -1580 +1681 @@
+-            SLIDING_WINDOW=sliding_window_val if window_segments else 0,
++            SLIDING_WINDOW=(sliding_window_val + vp_seg_extra) if window_segments else 0,

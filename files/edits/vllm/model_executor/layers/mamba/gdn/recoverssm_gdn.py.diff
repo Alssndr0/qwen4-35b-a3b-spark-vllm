@@ -4,69 +4,488 @@
 +# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
 @@ -16,0 +18 @@
 +import os  # [VP-PFC]
-@@ -32,0 +35,6 @@
-+
+@@ -33,0 +36,38 @@
 +# [VP-PFC] VP_PFC=1: replay records are row-indexed scratch owned by each GDN layer
 +# (`_vp_pfc_replay`, [max_num_seqs, HV, spec_query_len, V + K + 1] fp32) instead of
 +# a tensor in the KV-cache page indexed by the checkpoint block. Row = spec row of
 +# the step, the same order in the verify and in the commit that folds it.
 +_VP_PFC = os.environ.get("VP_PFC", "0") == "1"  # [VP-PFC]
-@@ -72,0 +81 @@
++
++# [VP-CV1] (campaign 2, DECISIONS CV1) VP_CV1=1 (needs VP_PFC): commit-in-verify. The commit defers the final-state
++# fold of a spec row whose state stays in its block with no boundary state due (most rows): it records the row's
++# accepted count in the layer's pending table instead. The next verify of that request (its row in the previous
++# commit step is cv1_prev_row[row], written by the runner's model state) loads the checkpoint, folds those records with
++# the commit's own fma sequence, rounds to the checkpoint dtype, stores it back and verifies from that value: the same
++# floats as commit-then-verify, without the commit's second read of the state. Records are double-buffered by a
++# device parity (cv1_par: the parity the current step's verify writes; flipped after each commit step), so a verify
++# never reads what it writes. A request that is alive but not a spec row of the next step is folded by
++# cv1_flush (model state, before the forward); finished and preempted requests drop their pending fold (their state
++# block is not published: deferred rows have no boundary state due).
++_VP_CV1 = _VP_PFC and os.environ.get("VP_CV1", "0") == "1"
++# [VP-GV3] (campaign 2, DECISIONS GV3) VP_GV3=1: the verify's token loop runs over the window's own tokens (a runtime
++# loop) instead of all SPEC_QUERY_LEN positions with the ones past the window masked (served windows are capped at 7
++# tokens from 4 requests and 6 from 8). VP_GV3=2: the unrolled loop with the positions past the window skipped. The
++# skipped positions stored nothing and left the state unchanged, so outputs, records and states are the same bits.
++# [VP-GV4] VP_GV3=3: the stock unrolled loop with token t + 1's inputs loaded before token t is computed; 4: the
++# same with positions past the window skipped. Same loads and arithmetic: same bits.
++_VP_GV3 = int(os.environ.get("VP_GV3", "0") or 0)
++_VP_GV3_LOGGED = False
++_CV1_GLOBALS: dict = {}
++
++
++def cv1_globals(device, rows: int):
++    """(par [1] int32, prev_row [rows] int32) shared by every GDN layer; fixed addresses for CUDA graphs."""
++    g = _CV1_GLOBALS.get("g")
++    if g is None:
++        _require(rows > 0, "[VP-CV1] globals must be created by a GDN layer first")
++        par = torch.zeros(1, dtype=torch.int32, device=device)
++        prev = torch.full((rows,), -1, dtype=torch.int32, device=device)
++        g = _CV1_GLOBALS["g"] = (par, prev)
++    return g
++
+@@ -37,0 +78,139 @@
++
++@triton.jit
++def _vp_gv4_load(  # [VP-GV4] the raw inputs of window token t (the stock loads, same masks)
++    t, query_len, bos, q_ptr, k_ptr, v_ptr, a_ptr, b_ptr, stride_q_token, stride_k_token, stride_v_token,
++    stride_a_token, stride_b_token, pid_h, pid_hv, offs_k, offs_v, mask_k, mask_v,
++    K: tl.constexpr, V: tl.constexpr,
++):
++    valid = t < query_len
++    tok = bos + t
++    q = tl.load(
++        q_ptr + tok * stride_q_token + pid_h * K + offs_k,
++        mask=valid & mask_k,
++        other=0.0,
++    )
++    k = tl.load(
++        k_ptr + tok * stride_k_token + pid_h * K + offs_k,
++        mask=valid & mask_k,
++        other=0.0,
++    )
++    v = tl.load(
++        v_ptr + tok * stride_v_token + pid_hv * V + offs_v,
++        mask=valid & mask_v,
++        other=0.0,
++    )
++    a = tl.load(a_ptr + tok * stride_a_token + pid_hv, mask=valid, other=0.0)
++    b = tl.load(b_ptr + tok * stride_b_token + pid_hv, mask=valid, other=0.0)
++    return q, k, v, a, b
++
++
++@triton.jit
++def _vp_gv4_compute(  # [VP-GV4] the stock loop body after its loads, on preloaded raw inputs
++    t, query_len, bos, state, qr, kr, vr, ar, br, out_ptr, rec_base, rec_ok, stride_out_token,
++    stride_replay_pos, stride_replay_dim, pid_hv, pid_v, offs_k, offs_v, mask_k, mask_v,
++    neg_A, dt_bias, scale, softplus_beta, softplus_threshold,
++    K: tl.constexpr, V: tl.constexpr, USE_QK_L2NORM: tl.constexpr,
++):
++    valid = t < query_len
++    tok = bos + t
++    q = qr.to(tl.float32)
++    k = kr.to(tl.float32)
++    v = vr.to(tl.float32)
++    x = ar.to(tl.float32) + dt_bias
++    sp = tl.where(
++        softplus_beta * x <= softplus_threshold,
++        (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
++        x,
++    )
++    g = neg_A * sp
++    beta = tl.sigmoid(br.to(tl.float32))
++    if USE_QK_L2NORM:
++        q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
++        k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
++    q = q * scale
++    decay = tl.exp(g)
++    new_state = state * decay
++    corr = (v - tl.sum(new_state * k[None, :], 1)) * beta
++    new_state = new_state + corr[:, None] * k[None, :]
++    state = tl.where(valid, new_state, state)
++    o = tl.sum(state * q[None, :], 1)
++    tl.store(
++        out_ptr + tok * stride_out_token + pid_hv * V + offs_v,
++        o.to(out_ptr.dtype.element_ty),
++        mask=valid & mask_v,
++    )
++    rec = rec_base + t * stride_replay_pos
++    rv = valid & rec_ok  # [VP-PFC]
++    tl.store(rec + offs_v * stride_replay_dim, corr, mask=rv & mask_v)
++    if pid_v == 0:
++        tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=rv & mask_k)
++        # the decay as multiplied here, so the commit replays this exact float
++        tl.store(rec + (V + K) * stride_replay_dim, decay, mask=rv)
++    return state
++
++
++@triton.jit
++def _vp_gv3_token(  # [VP-GV3] one window token of the verify (the stock loop body, unchanged)
++    t, query_len, bos, state, q_ptr, k_ptr, v_ptr, a_ptr, b_ptr, out_ptr, rec_base, rec_ok,
++    stride_q_token, stride_k_token, stride_v_token, stride_a_token, stride_b_token, stride_out_token,
++    stride_replay_pos, stride_replay_dim, pid_h, pid_hv, pid_v, offs_k, offs_v, mask_k, mask_v,
++    neg_A, dt_bias, scale, softplus_beta, softplus_threshold,
++    K: tl.constexpr, V: tl.constexpr, USE_QK_L2NORM: tl.constexpr,
++):
++    valid = t < query_len
++    tok = bos + t
++    q = tl.load(
++        q_ptr + tok * stride_q_token + pid_h * K + offs_k,
++        mask=valid & mask_k,
++        other=0.0,
++    ).to(tl.float32)
++    k = tl.load(
++        k_ptr + tok * stride_k_token + pid_h * K + offs_k,
++        mask=valid & mask_k,
++        other=0.0,
++    ).to(tl.float32)
++    v = tl.load(
++        v_ptr + tok * stride_v_token + pid_hv * V + offs_v,
++        mask=valid & mask_v,
++        other=0.0,
++    ).to(tl.float32)
++    x = (
++        tl.load(a_ptr + tok * stride_a_token + pid_hv, mask=valid, other=0.0).to(
++            tl.float32
++        )
++        + dt_bias
++    )
++    sp = tl.where(
++        softplus_beta * x <= softplus_threshold,
++        (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
++        x,
++    )
++    g = neg_A * sp
++    beta = tl.sigmoid(
++        tl.load(b_ptr + tok * stride_b_token + pid_hv, mask=valid, other=0.0).to(
++            tl.float32
++        )
++    )
++    if USE_QK_L2NORM:
++        q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
++        k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
++    q = q * scale
++    decay = tl.exp(g)
++    new_state = state * decay
++    corr = (v - tl.sum(new_state * k[None, :], 1)) * beta
++    new_state = new_state + corr[:, None] * k[None, :]
++    state = tl.where(valid, new_state, state)
++    o = tl.sum(state * q[None, :], 1)
++    tl.store(
++        out_ptr + tok * stride_out_token + pid_hv * V + offs_v,
++        o.to(out_ptr.dtype.element_ty),
++        mask=valid & mask_v,
++    )
++    rec = rec_base + t * stride_replay_pos
++    rv = valid & rec_ok  # [VP-PFC]
++    tl.store(rec + offs_v * stride_replay_dim, corr, mask=rv & mask_v)
++    if pid_v == 0:
++        tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=rv & mask_k)
++        # the decay as multiplied here, so the commit replays this exact float
++        tl.store(rec + (V + K) * stride_replay_dim, decay, mask=rv)
++    return state
+@@ -72,0 +252,5 @@
 +    replay_rows,  # [VP-PFC] rows of a row-indexed record buffer
-@@ -80,0 +90 @@
++    cv1_par_ptr,  # [VP-CV1] parity this step's records go to (device scalar)
++    cv1_prev_row_ptr,  # [VP-CV1] per spec row: its row in the previous commit step, or -1
++    cv1_pend_ptr,  # [VP-CV1] this layer's pending table [2, replay_rows, 2] int32 (count, source block)
++    stride_replay_par,  # [VP-CV1] record stride between the two parities
+@@ -80,0 +265,3 @@
 +    REPLAY_BY_ROW: tl.constexpr = False,  # [VP-PFC]
-@@ -113,0 +124,6 @@
++    CV1: tl.constexpr = False,  # [VP-CV1]
++    LOOP_MODE: tl.constexpr = 0,  # [VP-GV3]
+@@ -113,0 +301,6 @@
 +    # [VP-PFC] row mode: the record of spec row pid_b, not of its checkpoint block
 +    rec_idx = state_idx
 +    rec_ok = pid_b >= 0
 +    if REPLAY_BY_ROW:
 +        rec_idx = pid_b.to(tl.int64)
 +        rec_ok = pid_b < replay_rows
-@@ -115 +131 @@
+@@ -115,23 +308,57 @@
 -        replay_ptr + state_idx * stride_replay_block + pid_hv * stride_replay_head
+-    )
+-    for t in tl.static_range(SPEC_QUERY_LEN):
+-        valid = t < query_len
+-        tok = bos + t
+-        q = tl.load(
+-            q_ptr + tok * stride_q_token + pid_h * K + offs_k,
+-            mask=valid & mask_k,
+-            other=0.0,
+-        ).to(tl.float32)
+-        k = tl.load(
+-            k_ptr + tok * stride_k_token + pid_h * K + offs_k,
+-            mask=valid & mask_k,
+-            other=0.0,
+-        ).to(tl.float32)
+-        v = tl.load(
+-            v_ptr + tok * stride_v_token + pid_hv * V + offs_v,
+-            mask=valid & mask_v,
+-            other=0.0,
+-        ).to(tl.float32)
+-        x = (
+-            tl.load(a_ptr + tok * stride_a_token + pid_hv, mask=valid, other=0.0).to(
+-                tl.float32
 +        replay_ptr + rec_idx * stride_replay_block + pid_hv * stride_replay_head
-@@ -168 +184,2 @@
++    )
++    if CV1:  # [VP-CV1] fold the previous step's deferred records, store, verify from them
++        par = tl.load(cv1_par_ptr).to(tl.int64)
++        rec_base += par * stride_replay_par
++        prev = tl.load(cv1_prev_row_ptr + pid_b).to(tl.int64)
++        if prev >= 0:
++            n_prev = tl.load(cv1_pend_ptr + ((1 - par) * replay_rows + prev) * 2)
++            if n_prev > 0:
++                prev_base = (
++                    replay_ptr
++                    + (1 - par) * stride_replay_par
++                    + prev * stride_replay_block
++                    + pid_hv * stride_replay_head
++                )
++                h = state
++                for t in range(n_prev):
++                    rp = prev_base + t * stride_replay_pos
++                    c = tl.load(rp + offs_v * stride_replay_dim, mask=mask_v, other=0.0)
++                    kk = tl.load(rp + (V + offs_k) * stride_replay_dim, mask=mask_k, other=0.0)
++                    dec = tl.load(rp + (V + K) * stride_replay_dim)
++                    h = tl.fma(c[:, None], kk[None, :], h * dec)
++                hb = h.to(state_ptr.dtype.element_ty)
++                tl.store(
++                    state_ptr
++                    + state_idx * stride_state_block
++                    + pid_hv * stride_state_head
++                    + offs_v[:, None] * stride_state_v
++                    + offs_k[None, :] * stride_state_k,
++                    hb,
++                    mask=mask_state,
++                )
++                state = hb.to(tl.float32)
++    if LOOP_MODE == 0:  # stock: every window position, masked past the window
++        for t in tl.static_range(SPEC_QUERY_LEN):
++            valid = t < query_len
++            tok = bos + t
++            q = tl.load(
++                q_ptr + tok * stride_q_token + pid_h * K + offs_k,
++                mask=valid & mask_k,
++                other=0.0,
++            ).to(tl.float32)
++            k = tl.load(
++                k_ptr + tok * stride_k_token + pid_h * K + offs_k,
++                mask=valid & mask_k,
++                other=0.0,
++            ).to(tl.float32)
++            v = tl.load(
++                v_ptr + tok * stride_v_token + pid_hv * V + offs_v,
++                mask=valid & mask_v,
++                other=0.0,
++            ).to(tl.float32)
++            x = (
++                tl.load(a_ptr + tok * stride_a_token + pid_hv, mask=valid, other=0.0).to(
++                    tl.float32
++                )
++                + dt_bias
+@@ -139,11 +366,4 @@
+-            + dt_bias
+-        )
+-        sp = tl.where(
+-            softplus_beta * x <= softplus_threshold,
+-            (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
+-            x,
+-        )
+-        g = neg_A * sp
+-        beta = tl.sigmoid(
+-            tl.load(b_ptr + tok * stride_b_token + pid_hv, mask=valid, other=0.0).to(
+-                tl.float32
++            sp = tl.where(
++                softplus_beta * x <= softplus_threshold,
++                (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
++                x,
+@@ -151,22 +371,46 @@
+-        )
+-        if USE_QK_L2NORM:
+-            q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
+-            k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
+-        q = q * scale
+-        decay = tl.exp(g)
+-        new_state = state * decay
+-        corr = (v - tl.sum(new_state * k[None, :], 1)) * beta
+-        new_state = new_state + corr[:, None] * k[None, :]
+-        state = tl.where(valid, new_state, state)
+-        o = tl.sum(state * q[None, :], 1)
+-        tl.store(
+-            out_ptr + tok * stride_out_token + pid_hv * V + offs_v,
+-            o.to(out_ptr.dtype.element_ty),
+-            mask=valid & mask_v,
+-        )
+-        rec = rec_base + t * stride_replay_pos
 -        tl.store(rec + offs_v * stride_replay_dim, corr, mask=valid & mask_v)
-+        rv = valid & rec_ok  # [VP-PFC]
-+        tl.store(rec + offs_v * stride_replay_dim, corr, mask=rv & mask_v)
-@@ -170 +187 @@
+-        if pid_v == 0:
 -            tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=valid & mask_k)
-+            tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=rv & mask_k)
-@@ -172 +189 @@
+-            # the decay as multiplied here, so the commit replays this exact float
 -            tl.store(rec + (V + K) * stride_replay_dim, decay, mask=valid)
-+            tl.store(rec + (V + K) * stride_replay_dim, decay, mask=rv)
-@@ -193,0 +211 @@
++            g = neg_A * sp
++            beta = tl.sigmoid(
++                tl.load(b_ptr + tok * stride_b_token + pid_hv, mask=valid, other=0.0).to(
++                    tl.float32
++                )
++            )
++            if USE_QK_L2NORM:
++                q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
++                k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
++            q = q * scale
++            decay = tl.exp(g)
++            new_state = state * decay
++            corr = (v - tl.sum(new_state * k[None, :], 1)) * beta
++            new_state = new_state + corr[:, None] * k[None, :]
++            state = tl.where(valid, new_state, state)
++            o = tl.sum(state * q[None, :], 1)
++            tl.store(
++                out_ptr + tok * stride_out_token + pid_hv * V + offs_v,
++                o.to(out_ptr.dtype.element_ty),
++                mask=valid & mask_v,
++            )
++            rec = rec_base + t * stride_replay_pos
++            rv = valid & rec_ok  # [VP-PFC]
++            tl.store(rec + offs_v * stride_replay_dim, corr, mask=rv & mask_v)
++            if pid_v == 0:
++                tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=rv & mask_k)
++                # the decay as multiplied here, so the commit replays this exact float
++                tl.store(rec + (V + K) * stride_replay_dim, decay, mask=rv)
++    elif LOOP_MODE == 1:  # [VP-GV3] a runtime loop over the window's own tokens only
++        for t in range(0, query_len.to(tl.int32)):
++            state = _vp_gv3_token(t, query_len, bos, state, q_ptr, k_ptr, v_ptr, a_ptr, b_ptr, out_ptr, rec_base, rec_ok, stride_q_token, stride_k_token, stride_v_token, stride_a_token, stride_b_token, stride_out_token, stride_replay_pos, stride_replay_dim, pid_h, pid_hv, pid_v, offs_k, offs_v, mask_k, mask_v, neg_A, dt_bias, scale, softplus_beta, softplus_threshold, K, V, USE_QK_L2NORM)
++    elif LOOP_MODE == 2:  # [VP-GV3] the unrolled loop, positions past the window skipped
++        for t in tl.static_range(SPEC_QUERY_LEN):
++            if t < query_len:
++                state = _vp_gv3_token(t, query_len, bos, state, q_ptr, k_ptr, v_ptr, a_ptr, b_ptr, out_ptr, rec_base, rec_ok, stride_q_token, stride_k_token, stride_v_token, stride_a_token, stride_b_token, stride_out_token, stride_replay_pos, stride_replay_dim, pid_h, pid_hv, pid_v, offs_k, offs_v, mask_k, mask_v, neg_A, dt_bias, scale, softplus_beta, softplus_threshold, K, V, USE_QK_L2NORM)
++    else:  # [VP-GV4] modes 3 / 4: token t + 1's inputs are loaded before token t is computed (same loads, same values)
++        qn, kn, vn, an, bn = _vp_gv4_load(0, query_len, bos, q_ptr, k_ptr, v_ptr, a_ptr, b_ptr, stride_q_token, stride_k_token, stride_v_token, stride_a_token, stride_b_token, pid_h, pid_hv, offs_k, offs_v, mask_k, mask_v, K, V)
++        for t in tl.static_range(SPEC_QUERY_LEN):
++            qr, kr, vr, ar, br = qn, kn, vn, an, bn
++            if t + 1 < SPEC_QUERY_LEN:
++                qn, kn, vn, an, bn = _vp_gv4_load(t + 1, query_len, bos, q_ptr, k_ptr, v_ptr, a_ptr, b_ptr, stride_q_token, stride_k_token, stride_v_token, stride_a_token, stride_b_token, pid_h, pid_hv, offs_k, offs_v, mask_k, mask_v, K, V)
++            if LOOP_MODE == 3:
++                state = _vp_gv4_compute(t, query_len, bos, state, qr, kr, vr, ar, br, out_ptr, rec_base, rec_ok, stride_out_token, stride_replay_pos, stride_replay_dim, pid_hv, pid_v, offs_k, offs_v, mask_k, mask_v, neg_A, dt_bias, scale, softplus_beta, softplus_threshold, K, V, USE_QK_L2NORM)
++            else:
++                if t < query_len:
++                    state = _vp_gv4_compute(t, query_len, bos, state, qr, kr, vr, ar, br, out_ptr, rec_base, rec_ok, stride_out_token, stride_replay_pos, stride_replay_dim, pid_hv, pid_v, offs_k, offs_v, mask_k, mask_v, neg_A, dt_bias, scale, softplus_beta, softplus_threshold, K, V, USE_QK_L2NORM)
+@@ -193,0 +438,3 @@
 +    replay_by_row: bool = False,  # [VP-PFC]
-@@ -238,0 +257,2 @@
++    cv1: tuple | None = None,  # [VP-CV1] (par, prev_row, pend) with replay_cache = this parity's view [2, rows, ...]
++    loop_mode: int | None = None,  # [VP-GV3] None: VP_GV3
+@@ -238,0 +486,8 @@
++    _par_stride = 0  # [VP-CV1]
++    if cv1 is not None:  # [VP-CV1] replay_cache [2, rows, HV, spec_query_len, V + K + 1]
++        _require(replay_by_row and replay_cache.ndim == 5 and replay_cache.shape[0] == 2,
++                 "[VP-CV1] needs a two-parity row replay buffer")
++        _par_stride = replay_cache.stride(0)
++        replay_cache = replay_cache[0]
 +    if replay_by_row:  # [VP-PFC] [rows, HV, spec_query_len, V + K + 1]
 +        _rec = (replay_cache.shape[0], *_rec[1:])
-@@ -318,0 +339 @@
+@@ -282,0 +538,5 @@
++    global _VP_GV3_LOGGED  # [VP-GV3]
++    if _VP_GV3 and not _VP_GV3_LOGGED:
++        _VP_GV3_LOGGED = True
++        import logging
++        logging.getLogger("vllm").info("[VP-GV3] GDN verify token loop mode %d", _VP_GV3)
+@@ -318,0 +579,5 @@
 +        replay_cache.shape[0],  # [VP-PFC]
-@@ -326,0 +348 @@
++        cv1[0] if cv1 is not None else replay_cache,  # [VP-CV1] (unused unless CV1)
++        cv1[1] if cv1 is not None else replay_cache,
++        cv1[2] if cv1 is not None else replay_cache,
++        _par_stride,
+@@ -326,0 +592,3 @@
 +        REPLAY_BY_ROW=replay_by_row,  # [VP-PFC]
-@@ -353,0 +376 @@
++        CV1=cv1 is not None,  # [VP-CV1]
++        LOOP_MODE=_VP_GV3 if loop_mode is None else loop_mode,  # [VP-GV3]
+@@ -353,0 +622,4 @@
 +    replay_rows,  # [VP-PFC]
-@@ -359,0 +383 @@
++    cv1_par_ptr,  # [VP-CV1]
++    cv1_pend_addrs_ptr,  # [VP-CV1] per layer: its pending table [2, replay_rows, 2] int32
++    stride_replay_par,  # [VP-CV1]
+@@ -359,0 +632,3 @@
 +    REPLAY_BY_ROW: tl.constexpr = False,  # [VP-PFC]
-@@ -395 +419,6 @@
++    CV1: tl.constexpr = False,  # [VP-CV1]
++    FLUSH: tl.constexpr = False,  # [VP-CV1] fold pending rows of the previous parity (cv1_flush)
+@@ -370,9 +645,32 @@
+-    src = tl.load(state_indices_ptr + pid_b * stride_si).to(tl.int64)
+-    if src <= null_block_id:
+-        return
+-    n = tl.load(commit_lens_ptr + pid_b)
+-    if n == 0:
+-        return
+-    final_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
+-    if final_idx <= null_block_id:
+-        return
++    par = 0
++    if CV1:  # [VP-CV1]
++        par = tl.load(cv1_par_ptr).to(tl.int64)
++    if FLUSH:  # [VP-CV1] state_indices_ptr holds previous-step rows; count and block come from the pending table
++        par = 1 - par
++        row = tl.load(state_indices_ptr + pid_b * stride_si).to(tl.int64)
++        pend = tl.load(cv1_pend_addrs_ptr + pid_l).to(tl.pointer_type(tl.int32))
++        n = tl.load(pend + (par * replay_rows + row) * 2)
++        src = tl.load(pend + (par * replay_rows + row) * 2 + 1).to(tl.int64)
++        if (n <= 0) | (src <= null_block_id):
++            return
++        final_idx = src
++    else:
++        src = tl.load(state_indices_ptr + pid_b * stride_si).to(tl.int64)
++        n = tl.load(commit_lens_ptr + pid_b)
++        final_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
++        if CV1:  # [VP-CV1] defer in-block rows with no boundary state due
++            if not BOUNDARY:
++                bnd = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
++                defer = (src > null_block_id) & (n > 0) & (final_idx == src) & (bnd <= null_block_id)
++                if (pid_v == 0) & (pid_h == 0):
++                    pend = tl.load(cv1_pend_addrs_ptr + pid_l).to(tl.pointer_type(tl.int32))
++                    tl.store(pend + (par * replay_rows + pid_b) * 2, tl.where(defer, n, 0))
++                    tl.store(pend + (par * replay_rows + pid_b) * 2 + 1, src.to(tl.int32))
++                if defer:
++                    return
++        if src <= null_block_id:
++            return
++        if n == 0:
++            return
++        if final_idx <= null_block_id:
++            return
+@@ -395 +693,10 @@
 -    rec_base = replay_ptr + src * rbs + pid_h * stride_replay_head
 +    rec_idx = src
 +    if REPLAY_BY_ROW:  # [VP-PFC] the verify wrote this spec row's record by row
 +        if pid_b >= replay_rows:
 +            return
 +        rec_idx = pid_b.to(tl.int64)
++    if FLUSH:  # [VP-CV1]
++        rec_idx = row
 +    rec_base = replay_ptr + rec_idx * rbs + pid_h * stride_replay_head
-@@ -442,0 +472 @@
++    if CV1:  # [VP-CV1]
++        rec_base += par * stride_replay_par
+@@ -442,0 +750,4 @@
 +    replay_by_row: bool = False  # [VP-PFC]
-@@ -453,0 +484 @@
++    cv1_par: torch.Tensor | None = None  # [VP-CV1] device parity scalar
++    cv1_pend_addrs: torch.Tensor | None = None  # [VP-CV1] per-layer pending tables
++    cv1_par_stride: int = 0  # [VP-CV1]
+@@ -453,0 +765,3 @@
 +        replay_by_row: bool = False,  # [VP-PFC]
-@@ -474,0 +506,3 @@
++        cv1_pends: Sequence[torch.Tensor] | None = None,  # [VP-CV1]
++        cv1_par: torch.Tensor | None = None,  # [VP-CV1]
+@@ -461,0 +776,8 @@
++        cv1_par_stride = 0  # [VP-CV1] two-parity buffers: keep parity 0's view, pass the parity stride
++        if cv1_pends is not None:
++            _require(replay_by_row and cv1_par is not None and len(cv1_pends) == len(replays)
++                     and all(r.ndim == 5 and r.shape[0] == 2 for r in replays),
++                     "[VP-CV1] needs two-parity row replay buffers and a pending table per layer")
++            cv1_par_stride = replays[0].stride(0)
++            _require(all(r.stride(0) == cv1_par_stride for r in replays), "[VP-CV1] replay strides differ")
++            replays = [r[0] for r in replays]
+@@ -474,0 +797,3 @@
 +        if replay_by_row:  # [VP-PFC] row-indexed records, one row per spec row
 +            _rec = (replays[0].shape[0], *_rec[1:])
 +            _require(_rec[0] >= max_num_reqs, "row replay buffer is short")
-@@ -527,0 +562 @@
+@@ -527,0 +853,4 @@
 +            replay_by_row,  # [VP-PFC]
-@@ -536,2 +571,17 @@
++            cv1_par,  # [VP-CV1]
++            addr(list(cv1_pends)) if cv1_pends is not None else None,
++            cv1_par_stride,
+@@ -536,2 +865,32 @@
 -        if any(len(layer.kv_cache) != 3 for layer in layers):
 -            raise ValueError("GDN RecoverSSM pages must contain conv, state and replay")
 +        by_row = _VP_PFC  # [VP-PFC]
@@ -80,18 +499,60 @@
 +                    "[VP-PFC] GDN RecoverSSM needs 2-state pages and row replay buffers"
 +                )
 +            replays = [layer._vp_pfc_replay for layer in layers]
++            if _VP_CV1:  # [VP-CV1]
++                pends = [getattr(layer, "_vp_cv1_pend", None) for layer in layers]
++                if any(x is None for x in pends):
++                    raise ValueError("[VP-CV1] GDN layers need pending tables")
++                return cls.from_tensors(
++                    [layer.kv_cache[0] for layer in layers],
++                    [layer.kv_cache[1] for layer in layers],
++                    replays,
++                    spec_query_len=spec_query_len,
++                    max_num_reqs=max_num_reqs,
++                    conv_dim_first=is_conv_state_dim_first(),
++                    replay_by_row=True,
++                    cv1_pends=pends,
++                    cv1_par=cv1_globals(replays[0].device, replays[0].shape[1])[0],
++                )
 +        else:
 +            if any(len(layer.kv_cache) != 3 for layer in layers):
 +                raise ValueError(
 +                    "GDN RecoverSSM pages must contain conv, state and replay"
 +                )
 +            replays = [layer.kv_cache[2] for layer in layers]
-@@ -541 +591 @@
+@@ -541 +900 @@
 -            [layer.kv_cache[2] for layer in layers],
 +            replays,  # [VP-PFC]
-@@ -544,0 +595 @@
+@@ -544,0 +904 @@
 +            replay_by_row=by_row,  # [VP-PFC]
-@@ -683,0 +735 @@
+@@ -683,0 +1044,4 @@
 +            rr.shape[0],  # [VP-PFC] replay_rows
-@@ -696,0 +749 @@
++            self.cv1_par if self.cv1_par is not None else rr,  # [VP-CV1] (unused unless CV1)
++            self.cv1_pend_addrs if self.cv1_pend_addrs is not None else self.replay_base_addrs,
++            self.cv1_par_stride,
+@@ -696,0 +1061,2 @@
 +                REPLAY_BY_ROW=self.replay_by_row,  # [VP-PFC]
++                CV1=self.cv1_pend_addrs is not None,  # [VP-CV1]
+@@ -701,2 +1067,20 @@
+-
+-__all__ = ["GDNRecoverSSMCommitContext", "gdn_recoverssm_verify"]
++    def cv1_flush(self, rows: torch.Tensor) -> None:  # [VP-CV1]
++        """Fold the pending records of previous-commit-step rows `rows` (int32, device) into their state blocks: for
++        requests that are alive but not spec rows of this step. Before the forward; reads the previous parity."""
++        if self.cv1_pend_addrs is None or rows.numel() == 0:
++            return
++        ref = self.checkpoints[0]
++        _, HV, V, K = ref.shape
++        rr = self.replays[0]
++        _commit_gdn_state_kernel[(triton.cdiv(V, 16), rows.shape[0], len(self.checkpoints) * HV)](
++            ref, self.state_base_addrs, self.state_block_strides, rr, self.replay_base_addrs,
++            self.replay_block_strides, rows, self.commit_lens, self.final_state_indices,
++            self.boundary_state_indices, self.boundary_recovery_lens, NULL_BLOCK_ID,
++            ref.stride(1), ref.stride(2), ref.stride(3), rr.stride(1), rr.stride(2), rr.stride(3),
++            rows.stride(0), rr.shape[0], self.cv1_par, self.cv1_pend_addrs, self.cv1_par_stride,
++            K=K, V=V, BK=triton.next_power_of_2(K), BV=16, NUM_HEADS=HV, BOUNDARY=False,
++            REPLAY_BY_ROW=True, CV1=True, FLUSH=True, num_warps=4, num_stages=2,
++        )
++
++
++__all__ = ["GDNRecoverSSMCommitContext", "gdn_recoverssm_verify", "cv1_globals"]

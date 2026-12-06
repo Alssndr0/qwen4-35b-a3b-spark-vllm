@@ -1,5 +1,6 @@
 # New file in github.com/Alssndr0/qwen4-35b-a3b-spark-vllm (Apache-2.0), loaded by vLLM as vllm/campaign_vp_w8.py; see PATCHES.md.
-"""Campaign patch (vp-w8dense-v4: v3 + the drafter's in-boot INT8 / BF16 A/B switch, VP_W8_DRAFT_LIVE; without that
+"""(hd1-v2 = hd1-v1; hd1-v1 = vp-w8dense-v4 + VP_HD1, the INT8 hyper-connection chain of vllm/campaign_hc_chain.py.)
+Campaign patch (vp-w8dense-v4: v3 + the drafter's in-boot INT8 / BF16 A/B switch, VP_W8_DRAFT_LIVE; without that
  env the files behave exactly as vp-w8dense-v3).
  vp-w8dense-v3: v2 + the KT2 mid-row launch table in campaign_w8_gemv; log line names it.
  vp-w8dense-v2 (= v1 + small-M mode for hc / drafter; qwen4-35b-spark, DECISIONS VP2, VP3b): c5r's INT8 W8A16 dense layers and LM head on the
@@ -123,6 +124,12 @@ class CampaignW8LiveMethod:
 
 
 _LIVE = {"flag": None, "path": None, "value": None, "thread": None}
+# hd1-v1 (campaign 2, DECISIONS HD1): VP_HD1=1 runs the combine mixers' hc chain (<= VP_W8_HC_MAXM rows, INT8
+# copies) through vllm/campaign_hc_chain.py (split-K down + SiLU, fused up + gate mix).
+_HD1 = None
+if os.environ.get("VP_HD1", "0") == "1":
+    import vllm.campaign_hc_chain as _HD1
+_HD1_LOGGED = []
 
 
 def _read_live(path):
@@ -184,6 +191,13 @@ def _patch_hc_down(parent, maxm):
 
     def _down_and_inject(self, xn):
         if xn.shape[0] <= maxm:
+            if _HD1 is not None:  # hd1-v1 (campaign 2, DECISIONS HD1)
+                dm, um = self.input_mix_weight_down_block_inject, self.input_mix_weight_up
+                q, uq = getattr(dm, "vp_q8", None), getattr(um, "vp_q8", None)
+                if q is not None and uq is not None and _HD1.supported(xn, q, uq, self.hc_lowrank, self.hc_count):
+                    d, t = _HD1.hd1_down(xn, q, dm.vp_s8, uq, self.hc_lowrank, self.hc_count,
+                                         _HD1.launch_for(xn.shape[0]))
+                    return t, d[:, self.hc_lowrank:self.hc_lowrank + self.hc_count]
             d = self.input_mix_weight_down_block_inject(xn)
             lowrank, injection, _ = d.split([self.hc_lowrank, self.hc_count, self.pad_size], dim=-1)
             return hc_silu(lowrank, self.hc_count), injection
@@ -191,6 +205,25 @@ def _patch_hc_down(parent, maxm):
 
     parent._down_and_inject = types.MethodType(_down_and_inject, parent)
     parent._vp_down_patched = True
+    if _HD1 is not None:
+        orig_up = parent._up_gate_mix
+
+        def _up_gate_mix(self, lowrank, xn):
+            if xn.shape[0] <= maxm:
+                um = self.input_mix_weight_up
+                uq = getattr(um, "vp_q8", None)
+                dq = getattr(self.input_mix_weight_down_block_inject, "vp_q8", None)
+                if (uq is not None and dq is not None and lowrank.is_contiguous()
+                        and lowrank.shape[1] == self.hc_lowrank and lowrank.dtype == torch.bfloat16
+                        and _HD1.supported(xn, dq, uq, self.hc_lowrank, self.hc_count)):
+                    return _HD1.hd1_up(lowrank, xn, uq, um.vp_s8, self.hc_count, _HD1.launch_for(xn.shape[0]))
+            return orig_up(lowrank, xn)
+
+        parent._up_gate_mix = types.MethodType(_up_gate_mix, parent)
+        if not _HD1_LOGGED:
+            _HD1_LOGGED.append(1)
+            log.info("[VP-HD1] hyper-connection chain on INT8 copies: split-K down + SiLU, fused up + gate mix, "
+                     "<= %d rows, launch table %s", min(maxm, _HD1.MAX_M), _HD1.TABLE)
 
 
 def convert_target(model: nn.Module, drafter: nn.Module | None = None) -> int:

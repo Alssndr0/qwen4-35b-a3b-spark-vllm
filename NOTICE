@@ -12,7 +12,7 @@ The engine is the public image myllmbox/qwen4-35b-a3b-vllm:v1 (pinned by digest 
 run.sh: vLLM (https://github.com/vllm-project/vllm, Apache 2.0) at commit f247de72b with the changes described by its
 publishers in https://github.com/myllmbox/qwen4-35B-A3B-recipe. This repository changes that image's files only at
 container start, inside the container: files/edits/ holds unified diffs without context lines (our added lines and the
-few original lines they replace) and files/modules/ holds new files of ours. files/apply.py checks the sha256 of
+original lines they replace) and files/modules/ holds new files of ours. files/apply.py checks the sha256 of
 every file before and after. Each changed or new file starts with a one-line notice naming this repository.
 
 mbx_sched.py, mbx_sidecar.py (files/modules/) and the matching hooks are a port of the layer-sliced prefill in

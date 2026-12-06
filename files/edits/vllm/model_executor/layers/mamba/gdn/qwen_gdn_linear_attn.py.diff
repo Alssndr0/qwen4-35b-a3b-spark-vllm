@@ -2,20 +2,22 @@
 +++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -0,0 +1 @@
 +# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
-@@ -29,0 +31,6 @@
+@@ -29,0 +31,8 @@
 +
 +# [VP-PFC] VP_PFC=1: the RecoverSSM replay record (per-step scratch written by the
 +# verify, read by the commit) lives in a per-layer row-indexed buffer instead of the
 +# KV-cache page. The page then matches the non-RecoverSSM GDN page, the attention
 +# block stays at --block-size (1344) and prefix hits keep the 1344-token grid.
 +_VP_PFC = os.environ.get("VP_PFC", "0") == "1"  # [VP-PFC]
-@@ -735 +742 @@
++# [VP-CV1] commit-in-verify (recoverssm_gdn.py): two-parity row records and a pending table per layer
++_VP_CV1 = _VP_PFC and os.environ.get("VP_CV1", "0") == "1"
+@@ -735 +744 @@
 -        if rssm:
 +        if rssm and not _VP_PFC:  # [VP-PFC] record kept out of the page
-@@ -755 +762 @@
+@@ -755 +764 @@
 -        if rssm:
 +        if rssm and not _VP_PFC:  # [VP-PFC]
-@@ -1005,0 +1013,23 @@
+@@ -1005,0 +1015,39 @@
 +        # [VP-PFC] Row-indexed replay record: one row per spec-decode request of the
 +        # step (max_num_seqs rows), written by the verify and folded by the commit of
 +        # the same step. Same floats as the in-page record, other address only.
@@ -23,7 +25,8 @@
 +            self.register_buffer(
 +                "_vp_pfc_replay",
 +                self.conv1d.weight.new_empty(
-+                    (
++                    (2,) * _VP_CV1  # [VP-CV1] two parities
++                    + (
 +                        vllm_config.scheduler_config.max_num_seqs,
 +                        self.num_v_heads // self.tp_size,
 +                        self.num_spec + 1,
@@ -37,11 +40,35 @@
 +                "[VP-PFC] GDN RecoverSSM replay record off the KV page: %s per layer",
 +                tuple(self._vp_pfc_replay.shape),
 +            )
++            if _VP_CV1:  # [VP-CV1] (count, source block) per parity and row
++                self.register_buffer(
++                    "_vp_cv1_pend",
++                    torch.zeros(
++                        (2, vllm_config.scheduler_config.max_num_seqs, 2),
++                        dtype=torch.int32,
++                        device=self.conv1d.weight.device,
++                    ),
++                    persistent=False,
++                )
++                logger.info_once("[VP-CV1] GDN commit-in-verify on: records %s per layer",
++                                 tuple(self._vp_pfc_replay.shape))
++            else:
++                self._vp_cv1_pend = None
 +        else:  # [VP-PFC]
 +            self._vp_pfc_replay = None  # [VP-PFC]
-@@ -2309 +2339,4 @@
++            self._vp_cv1_pend = None  # [VP-CV1]
+@@ -2293,0 +2342 @@
++                cv1_globals,
+@@ -2297,0 +2347,5 @@
++            _cv1 = None  # [VP-CV1]
++            if _VP_CV1:
++                _cv1 = cv1_globals(ssm_state.device, self._vp_pfc_replay.shape[1]) + (
++                    self._vp_cv1_pend,
++                )
+@@ -2309 +2363,5 @@
 -                replay_cache=self_kv_cache[2],
 +                replay_cache=(  # [VP-PFC]
 +                    self._vp_pfc_replay if _VP_PFC else self_kv_cache[2]
 +                ),
 +                replay_by_row=_VP_PFC,  # [VP-PFC]
++                cv1=_cv1,  # [VP-CV1]

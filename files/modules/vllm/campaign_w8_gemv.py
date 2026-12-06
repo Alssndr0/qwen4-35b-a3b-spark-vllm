@@ -149,6 +149,51 @@ _MID_HC = {
 for _b, _t in _MID_HC.items():
     MID_TABLE[_b].update(_t)
 
+# dm2-v1 (campaign 2, DECISIONS DM2, logs/dm2-full.log 2026-12-06 13:39): the DFlash2 drafter's context projection fc
+# (N 2048, K 10240) when VP_W8_DRAFT covers it and VP_W8_DRAFT_MAXM > 16 sends 17..64-row calls to the INT8 copy
+# (default GEMM launch 150 us; the full sweep's best at each bucket's representative row count, 24 rows 101.3 us,
+# 48 rows 103.9 us; BF16 cuBLAS 195-201 us).
+_MID_DM2 = {24: {(2048, 10240): ("wide", 64, 128, 8, 3)}, 48: {(2048, 10240): ("gemm", 16, 32, 256, 4, 4)}}
+for _b, _t in _MID_DM2.items():
+    MID_TABLE[_b].update(_t)
+MID_TAG = MID_TAG + " + dm2 fc"
+
+# fm1-v1 (campaign 2, DECISIONS FM1 / DT1): launches for shapes that ran untuned defaults in the serve (the final
+# hyper-connection mixer 256 x 8192, the drafter's o / down / qkv), from kernels/bench_fm1dt1_vllm.py, given as env:
+#   VP_W8_MID_EXTRA="24:256x8192=gemm,16,32,256,4,4|2048x2048=wide,32,256,8,3;48:..."   (17-32 / 33-64 row buckets)
+#   VP_W8_GEMV_EXTRA="256x8192=16,256,4,3|..."                                          (<= 16 rows, GEMV launches)
+import os as _os
+
+
+def _parse_extra_mid(raw):
+    t = {}
+    for part in filter(None, raw.split(";")):
+        b, items = part.split(":", 1)
+        for it in filter(None, items.split("|")):
+            shp, v = it.split("=")
+            n_, k_ = (int(x) for x in shp.split("x"))
+            f = v.split(",")
+            t.setdefault(int(b), {})[(n_, k_)] = (f[0],) + tuple(int(x) for x in f[1:])
+    return t
+
+
+def _parse_extra_gemv(raw):
+    t = {}
+    for it in filter(None, raw.split("|")):
+        shp, v = it.split("=")
+        n_, k_ = (int(x) for x in shp.split("x"))
+        t[(n_, k_)] = tuple(int(x) for x in v.split(","))
+    return t
+
+
+_EXTRA_MID = _parse_extra_mid(_os.environ.get("VP_W8_MID_EXTRA", ""))
+_EXTRA_GEMV = _parse_extra_gemv(_os.environ.get("VP_W8_GEMV_EXTRA", ""))
+for _b, _t in _EXTRA_MID.items():
+    MID_TABLE[_b].update(_t)
+GEMV_LAUNCH.update(_EXTRA_GEMV)
+if _EXTRA_MID or _EXTRA_GEMV:
+    MID_TAG = MID_TAG + " + fm1 extra %d mid, %d gemv" % (sum(len(v) for v in _EXTRA_MID.values()), len(_EXTRA_GEMV))
+
 
 
 def _mid_launch(m, n, k):
