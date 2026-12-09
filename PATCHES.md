@@ -20,7 +20,12 @@ point, which:
 
 Any other hash stops the start with an error, so a different image never runs with half of the changes. A restarted
 container finds the files already in place and skips them. `run.sh` also runs `apply.py --check` in a throwaway
-container before every boot. The diffs have no context lines (the file they apply to is pinned by its sha256): they
+container before every boot.
+
+Three CUDA kernels of this recipe ship as source in `files/kernels/` ([Custom CUDA kernels](#custom-cuda-kernels)).
+On the first run, `run.sh` builds them inside the pinned image with its own compiler (no GPU needed, a few minutes)
+into `cache/kernels/<hash of the sources>/`, and the serve mounts that directory read-only at `/pfk`. A changed
+source gets a new directory, so a stale build is never loaded. The diffs have no context lines (the file they apply to is pinned by its sha256): they
 hold our added lines and the original lines we replace. Every changed file starts with a one-line notice naming
 this repository.
 
@@ -51,6 +56,18 @@ Everything in their `recipe.yaml` (commit `a04ddda`) is kept: the same image, fl
 | `VP_HCMIX` | `512,32,256,32,4,3` | Their fused hyper-connection "up projection + gate mix" Triton kernel, which their image runs only on other GPUs, also runs on the GB10 for batches of 512 tokens or more, with a launch tuned on this GPU [HM1]. |
 | `MBX_SIDECAR` | 1 | The worker side of layer-sliced prefill (below). |
 | `MBX_SMOOTH_FILE` | `/cache/mbx-smooth.json` | The pacing policy file. The serve re-reads it when it changes. `run.sh` copies `files/mbx-smooth.json` there when `cache/` has none. |
+| `VP_PF` | 16 items (see `run.sh`) | The exact prefill items, listed in [Exact prefill](#exact-prefill). `VP_PF_LIVE` is empty: no live switch file. |
+| `VP_PF_DOWN`, `VP_PF_MIX`, `VP_PF_DET_BR`, `VP_PF_DET_WARPS`, `VP_PF_HCF2_MINM`, `VP_PF_CV4_T`, `VP_PF_HG2`, `VP_PF_HG2_MINR`, `VP_PF_HG2T`, `VP_PF_QSA_LO`, `PF_QSA_MIN_ROWS` | tables and thresholds | Launches and row thresholds for those items, measured on the GB10. Each is documented at the top of `files/modules/vllm/campaign_pf.py`. |
+| `VP_W8_PF` | 1 | Launches of the INT8 GEMM tuned for prefill chunks (more than 128 rows). Same INT8 values and the same single rounding, so bit-identical outputs [W8PF]. |
+| `VP_PF_SILU_SO`, `VP_PF_SKE_SO`, `PF_QSA_SO`, `PF_QSA_SO_G4`, `VP_PF_QSA_DIR` | paths under `/pfk` | The custom kernels `run.sh` builds ([Custom CUDA kernels](#custom-cuda-kernels)). |
+| `HUMMING_CACHE_DIR` | `/cache/humming` | Where the humming library in the image keeps the kernels it compiles for the HUMD item. |
+| `--prefix-match-unit` | 64 | Prefix-cache hits can end at any 64-token boundary inside the 1,344-token page instead of only at page ends (the image's fine-grained hits) [PMU]. |
+| `VP_PMU_DFLASH` | 1 | The drafter's KV gets the same 64-token hits; its cache manager otherwise stops at page ends, which made the target's finer hit useless [PMU-D]. |
+| `VP_PMU_NOSPLIT` | 1 | The 64-token checkpoint at a prompt's tail is kept only when the chunk being computed contains it; the scheduler never adds a chunk for it [PMU-D2]. |
+| `VP_RR`, `VP_RR_MAXLEN`, `VP_RR_SPARES` | 1, 300000, 2 | Reply reuse ([Agent follow-up turns](#agent-follow-up-turns-reply-reuse)) [RR, RR2]. |
+| `VP_JX` | 1 | A follow-up turn's prompt is computed as one chunk instead of being stopped at the old cache junction [JX]. |
+| `VP_XB` | 1 | The drafter's blocks of a reply that crossed a page boundary are cached too [XB-g3]. |
+| `--enable-scale-out` | | Registers vLLM's token-in route `/inference/v1/generate`, which our cache probes used during tuning. Serving through `/v1` is unchanged. |
 
 ## Engine files
 
@@ -59,20 +76,27 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 | File | Kind | Lines | What changes |
 |---|---|---|---|
 | `vllm/campaign_vp_w8.py` | new | | The INT8 conversion at load (dense, head, hyper-connections, drafter) and the routing of calls to the INT8 kernels by row count. |
-| `vllm/campaign_w8_gemv.py` | new | | The INT8 W8A16 Triton GEMV and GEMM, with launch tables measured on the GB10 for every INT8 shape at 1 to 128 rows [KT2, KT3]. |
+| `vllm/campaign_w8_gemv.py` | new | | The INT8 W8A16 Triton GEMV and GEMM, with launch tables measured on the GB10 for every INT8 shape at 1 to 128 rows [KT2, KT3] and for prefill chunks [W8PF]. |
 | `vllm/campaign_hc_chain.py` | new | | The two hyper-connection chain kernels and their launch table [HD1b]. |
-| `vllm/v1/worker/gpu/model_runner.py` | edit | +5 | Calls the INT8 conversion once the drafter has loaded. |
+| `vllm/campaign_pf.py` | new | | The exact prefill items ([Exact prefill](#exact-prefill)): their Triton kernels, the hooks into the MoE, hyper-connection and sparse-attention paths, and the loading of the custom kernels. |
+| `vllm/campaign_pf_gdn.py` | new | | The GDN in-projection GEMM with the causal convolution in its epilogue [CV, CV4]. |
+| `vllm/campaign_humd.py` | new | | The routed experts' down projection on the image's humming kernel, with Marlin's epilogue rebuilt around it [HUMD, HG2]. |
+| `vllm/vp_rr.py` | new | | Reply reuse: where a reply's state is written and when it is published [RR]. |
+| `vllm/v1/worker/gpu/model_runner.py` | edit | +15 | Calls the INT8 conversion once the drafter has loaded, and installs the prefill items. |
 | `vllm/campaign_vp_hot.py` | new | | Builds the 49,152-row NVFP4 draft head. |
 | `vllm/v1/worker/gpu/spec_decode/dflash/utils.py` | edit | +5 | Calls it after their head copy. |
 | `vllm/model_executor/models/qwen3_dflash2.py` | edit | +7 | The drafter's candidate step uses the pruned head and maps ids back. |
-| `vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py` | edit | +60, -3 | The replay record in a per-layer buffer indexed by batch row [VP-PFC], kept in two copies that alternate between steps, plus the table of pending folds [CV1]. |
-| `vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py` | edit | +454, -71 | The verify and commit kernels address that buffer by row [VP-PFC]; the commit defers in-block states and the verify folds them in first [CV1]; the verify's token loop loads ahead and stops at the window [GV4]. |
+| `vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py` | edit | +184, -4 | The replay record in a per-layer buffer indexed by batch row [VP-PFC], kept in two copies that alternate between steps, plus the table of pending folds [CV1]; the prefill path through the fused convolution GEMM [CV]. |
+| `vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py` | edit | +485, -71 | The verify and commit kernels address that buffer by row [VP-PFC]; the commit defers in-block states and the verify folds them in first [CV1]; the verify's token loop loads ahead and stops at the window [GV4]; the commit also writes the state at the reply's 64-token point into a spare page [RR]. |
 | `vllm/v1/attention/backends/gdn_recoverssm.py` | edit | +5, -1 | Passes the speculative rows to the layers [CV1]. |
+| `vllm/v1/attention/backends/ple_recoverssm.py` | edit | +12 | The same 64-token point for the per-layer-embedding layer's convolution window [RR]. |
 | `vllm/v1/worker/gpu/model_states/recoverssm.py` | edit | +73 | Tracks each request's previous batch row, folds in the pending tokens of requests that skip a step, finish or are preempted, and switches the record copy after each step [CV1]. |
 | `vllm/v1/worker/gpu/model_states/mamba_hybrid.py` | edit | +8, -1 | Hands those calls to the RecoverSSM state [CV1]. |
 | `vllm/v1/attention/ops/triton_unified_attention.py` | edit | +103, -3 | The `VP_DA1B` launch table for the drafter's attention [DA1b]. |
-| `vllm/models/qwen4_exp/nvidia/model.py` | edit | +136, -3 | The page layout without the record [VP-PFC], and the layer-sliced prefill hook [VP-SL]. |
-| `vllm/models/qwen4_exp/nvidia/hyperconnection.py` | edit | +40 | The fused up + gate mix on sm12x from `VP_HCMIX` [HM1]. |
+| `vllm/models/qwen4_exp/nvidia/model.py` | edit | +207, -4 | The page layout without the record [VP-PFC], the layer-sliced prefill hook [VP-SL], and the prefill hooks of the exact items. |
+| `vllm/models/qwen4_exp/nvidia/hyperconnection.py` | edit | +55 | The fused up + gate mix on sm12x from `VP_HCMIX` [HM1]; prefill rows take the chain of [HCF]. |
+| `vllm/v1/core/single_type_kv_cache_manager.py` | edit | +334, -3 | 64-token hits for the drafter [PMU-D]; the spare state pages and the publication of a reply's 64-token point [RR, RR2]; the drafter blocks of block-crossing replies [XB-g3]. |
+| `vllm/v1/core/sched/scheduler.py` | edit | +58, -2 | No extra chunk for the tail checkpoint [PMU-D2]; no junction stop on follow-up turns [JX]; a live chunk cap that only tuning probes used, inert without `VP_CK_LIVE` [CK]. |
 | `mbx_sched.py` | new | | The scheduler with the pacing policies (a port of the one in [qwen38-flash-coder](https://github.com/Alssndr0/qwen38-flash-coder)). |
 | `mbx_sidecar.py` | new | | The worker side of layer-sliced prefill (same origin). It also tells the sync-free count which steps carry a slice [BCF]. |
 | `vllm/vp_bcfree.py` | new | | The sync-free `torch.bincount` [BCF]. |
@@ -80,6 +104,61 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 
 Plus one data file, `files/data/hot49152_mix.pt`, the draft vocabulary (a list of token ids), mounted read-only at
 `/draftvocab/hot49152_mix.pt`. It is the same file as in the SGLang recipe.
+
+### Custom CUDA kernels
+
+`files/kernels/` holds the source of three kernels the prefill items load. `run.sh` builds them once in the image
+(see [How the changes are applied](#how-the-changes-are-applied)); nothing is downloaded for them.
+
+| Directory | Built as | What it is |
+|---|---|---|
+| `pf-silu` | `pf_marlin.so` (torch extension) | vLLM's Marlin MoE kernel (Apache-2.0) with SiLU-and-mul fused into the epilogue of the routed experts' first GEMM, plus a small kernel for the stream-K tail rows. Same grid, tiles, K split and fp32 reduction as Marlin, and the same SiLU instruction sequence as vLLM's `silu_and_mul`, so bit-identical outputs [SILU]. The vLLM headers it needs are vendored unchanged from vLLM `a24668bd`. |
+| `pf-silu2` | `pf_marlin2.so` | The same, plus a narrower launch for calls of 8,192 rows or more that reproduces the wide launch's stream-K split, so every output sums the same partials in the same order [SKE]. |
+| `pf-qsa` | `libpfqsa.so`, `libpfqsa_g4.so` (nvcc, loaded with ctypes) | A fork of FlashInfer's cake QSA NVFP4 sparse-attention kernel (Apache-2.0; the original is `src/cake_ecb46_kernel.orig.cu`) in which 2 or 4 adjacent prompt rows share each decoded K/V tile [QSA]. The fork is made by exact text edits, so the decoding, scaling, masking, softmax and epilogue arithmetic is cake's own. |
+
+The builds were checked against the ones measured during tuning: every library carries identical GPU code, compared
+instruction by instruction. The files themselves differ only in the temporary names nvcc writes into them (and, for
+the QSA sources, the two-line notice at the top).
+
+### Exact prefill
+
+Prompt reading on this box is mostly the routed experts, the hyper-connection chain, the GDN projections and the
+sparse attention. These items speed those up for prefill calls only (decode and verify steps keep their kernels).
+Each one either gives the same bits or only changes the order of fp32 sums. All of them are on (`VP_PF`):
+
+| Item | What it does | Outputs |
+|---|---|---|
+| `dpack` | Packs each expert's rows in ascending order with a counting sort, instead of the stock packing whose atomic slot claims put rows in a different order on every call. Routed expert outputs become reproducible run to run. | one of the orders stock produces |
+| `silu`, `ske` | The routed experts' first GEMM and SiLU-and-mul in one Marlin launch, and a narrower launch for large calls (`pf-silu`, `pf-silu2`). | bit-identical |
+| `humd`, `wf`, `hg2`, `hg2t` | The routed experts' down projection runs on the humming GEMM in the image (one block per output tile over the whole K), with Marlin's epilogue (top-k weight, scale, sum) rebuilt op for op in a Triton kernel; `wf` folds that sum into the next hyper-connection kernel; `hg2` and `hg2t` pick humming's tile configs by row count. Needs a humming-format copy of the expert down weights: about 5.6 GiB more memory. | fp32 order of the GEMM's K loop |
+| `hcf`, `hcft` | The hyper-connection chain for calls of 3,072 rows or more: the combine writes no normalized copy, the down GEMM (Triton) rebuilds it in its prologue and applies the SiLU in its epilogue, and the up + gate mix rebuilds it again; `hcft` splits the down GEMM in column blocks with a launch table. | fp32 order of the down GEMM (Triton instead of cuBLAS) |
+| `qsa4`, `qsalo` | Sparse attention for prompt rows: 4 adjacent rows per CTA over the union of their selected blocks (`pf-qsa`), from 512 rows (`qsalo`) instead of 4,096. | fp32 order of the attention sums |
+| `det` | Sorts each prompt row's selected attention blocks before the attention, so the sums run in the same order every time. | fp32 order, now fixed |
+| `cv`, `cv4` | The GDN causal convolution, SiLU and the small per-token preparation fused into the epilogue of the GDN in-projection GEMM, with a restructured epilogue and two launches from 2,048 rows. | bit-identical |
+| `gnz` | The GDN gated norm reads its gate input in place instead of from a contiguous copy. | bit-identical |
+| `w8pf` | Prefill launches of the INT8 GEMM (`VP_W8_PF`). | bit-identical |
+
+### Agent follow-up turns (reply reuse)
+
+A coding agent sends the whole conversation again on every turn: the old prompt, the model's own reply (reasoning
+and tool calls, token for token), then the new tool results. vLLM's prefix cache could reuse only the old prompt,
+cut back to the last full 1,344-token page, so every turn recomputed the reply and up to a page of prompt. These
+changes let the next turn start much later:
+
+- **64-token hits** [PMU, PMU-D, PMU-D2]: hits end at the last 64-token boundary, for the target and for the drafter.
+- **Reply reuse** [RR, RR2]: the linear-attention state is also written at the last 64-token boundary the reply
+  reaches (into one of two spare pages per request, alternating), and published with the attention and drafter
+  blocks when the request finishes, so the next turn's hit can extend over the reply. The page's earlier key at the
+  old prompt's end is kept beside the new one [RRK], so a next turn that does not repeat the reply (a client that
+  edits it, or a template that drops the reasoning after a new user message) still hits where it did before.
+- **Drafter blocks of block-crossing replies** [XB-g3]: when a reply crosses a page boundary, the drafter's blocks
+  below that point are cached too, so those turns hit as well.
+- **One chunk per follow-up turn** [JX]: the scheduler no longer stops a short follow-up prompt at the old cache
+  junction, which split it into two forward passes.
+
+The reused states are the ones the serve computed while it generated those tokens. Computing them again in a
+prefill would round differently, so a follow-up turn can differ from a recomputed one at rounding level; the gates
+checked that this stays at the noise floor (see [Effect on outputs](#effect-on-outputs)).
 
 ## Prefill pacing: layer-sliced prefill (on by default)
 
@@ -140,6 +219,19 @@ own, its next-token drift against the model card's settings was 0.0220 per token
 the model card's settings 0.0220). The hyper-connection down projection split along K [HD1b] adds its fp32 partial
 sums in another fixed order: its output differs from the previous path by 2 to 4 x 10^-4 (relative RMS), an order
 below either path's own error against an fp64 reference (about 2 x 10^-3).
+
+**Prompt reading** (`VP_PF`): each item gives the same bits as the path it replaces or adds fp32 sums in another
+order (the Outputs column of [Exact prefill](#exact-prefill)), and with `det` and `dpack` prompt reading is
+deterministic run to run. The whole stack against the previous version of this recipe: KL 0.0205 per token, top-1
+agreement 95.2 % (teacher-forced, 10,048 positions).
+
+**Cache reuse** (64-token hits, reply reuse, the drafter blocks of crossing replies, one chunk per turn): a hit
+reuses states the serve computed itself, so a reused turn differs from a recomputed one only by where the
+computation was split, as with any prefix-cache hit. Measured at the reuse points against a cold recomputation,
+a hit inside the reply is as close to cold as an ordinary 64-token prompt hit at the same point (mean KL over the
+first 50 tokens 0.152 against 0.118, top-1 agreement 83.6 % against 83.0 %), and repeated hits at the same point
+give the same bits. Follow-up forwards shorter than 512 rows are not bit-reproducible run to run on this stack, with
+or without reuse (their sparse-attention sums are not sorted).
 
 **Draft side; the target's distribution stays exact:** the INT8 drafter layers, the drafter's attention on the Triton
 kernel and the pruned draft vocabulary change only what is proposed. Every drafted token is still accepted or rejected

@@ -1,0 +1,18 @@
+--- a/vllm/v1/attention/backends/ple_recoverssm.py
++++ b/vllm/v1/attention/backends/ple_recoverssm.py
+@@ -0,0 +1,2 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/attention/backends/ple_recoverssm.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified for tuning campaign 2 (VP-RR, reply reuse; inert unless VP_RR=1) from the myllmbox/qwen4-35b-a3b-vllm:v1 image.
+@@ -16,0 +19 @@
++from vllm import vp_rr as _vp_rr  # [VP-RR]
+@@ -169,0 +173,10 @@
++        if _vp_rr.ON and block_table is not None:  # [VP-RR] window at the hash-grid position -> spare block
++            if getattr(self, "_rr_idx", None) is None:
++                self._rr_idx = torch.empty_like(self.commit_lens)
++                self._rr_len = torch.empty_like(self.commit_lens)
++            _vp_rr.plan(self._rr_idx, self._rr_len, num_accepted_tokens, request_indices, state_indices,
++                        query_start_loc, block_table, num_computed_tokens, mamba_block_size, NULL_BLOCK_ID,
++                        self.spec_query_len)
++            _vp_rr.conv(self.conv_states[0], self.base, self.bstride, self.dstride, self.tstride, state_indices,
++                        self._rr_idx, self._rr_len, NULL_BLOCK_ID, self.conv_dim, self.hist,
++                        len(self.conv_states))

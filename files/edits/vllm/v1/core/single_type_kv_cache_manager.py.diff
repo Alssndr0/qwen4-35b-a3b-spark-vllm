@@ -1,0 +1,366 @@
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -0,0 +1,4 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/core/single_type_kv_cache_manager.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
++# Modified for tuning campaign 2: [VP-PMU] (DFlash fine-grained hits) and [VP-RR] / [VP-RR2] (reply reuse; inert unless VP_RR=1); [VP-RR3] RR2 + publication trace (VP_RR2_TRACE=1);
++# [VP-XBG3] XB-g (drafter tails at RR's g, stock b state suppressed with XB on) on RR2 (DECISIONS 2026-12-09 XB-g2).
++# [VP-RRK] RR's attention / drafter key at g is added beside the block's shorter prompt-tail key (DECISIONS 2026-12-09 RRK).
+@@ -3,0 +8 @@
++import os
+@@ -21,0 +27 @@
++    make_block_hash_with_group_id,
+@@ -37,0 +44,155 @@
++
++# [VP-RR] (DECISIONS 2026-12-09 RR) reply reuse: when a request finishes, publish the prefix-cache entry at the largest
++# hash-grid position g <= num_tokens - 1 whose recurrent state the RecoverSSM commit wrote during decode into the
++# request's spare state block (vllm/vp_rr.py), plus the attention groups' partial blocks at g. Skipped (no entry) when
++# a later window (post-stop accepted drafts, the async in-flight step) could have crossed the next grid position.
++_VP_RR = os.environ.get("VP_RR", "0") == "1"
++_VP_RR_UNIT = int(os.environ.get("VP_RR_UNIT", "64") or 64)
++_VP_RR_MARGIN = int(os.environ.get("VP_RR_MARGIN", "16") or 16)
++_VP_RR_MAXLEN = int(os.environ.get("VP_RR_MAXLEN", "0") or 0)
++_VP_RR_SPARES = int(os.environ.get("VP_RR_SPARES", "1") or 1)  # [VP-RR2] 2: parity spares (vllm/vp_rr.py)
++_VP_RR_STATS: dict = {}
++_VP_RR2_TRACE = os.environ.get("VP_RR2_TRACE", "0") == "1"  # [VP-RR3] one line per publication (probe builds)
++_VP_RR2_TRACE_GROUP: list = []
++
++
++def _vp_rr_log(msg: str, *args) -> None:
++    from vllm.logger import init_logger
++
++    init_logger(__name__).info("[VP-RR] " + msg, *args)
++
++
++def _vp_rr_point(request: "Request", hash_block_size: int, block_size: int) -> int:
++    if request.status not in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
++        return 0
++    last = request.num_tokens - 1
++    g = last // _VP_RR_UNIT * _VP_RR_UNIT
++    if g <= request.num_prompt_tokens or g % hash_block_size:
++        return 0
++    if _VP_RR_SPARES == 2:
++        # [VP-RR2] the next grid crossing writes the other spare; a block boundary crossed after g would move the
++        # final column onto g's spare, so none may lie in (g, last + margin].
++        if (last + _VP_RR_MARGIN) // block_size != g // block_size:
++            return 0
++    elif (last + _VP_RR_MARGIN) // _VP_RR_UNIT * _VP_RR_UNIT != g:
++        return 0
++    if len(request.block_hashes) * hash_block_size < g:
++        return 0
++    return g
++
++
++def _vp_rr_count(key: str, group: int, g: int = 0, request: "Request | None" = None) -> None:
++    k = (key, group)
++    n = _VP_RR_STATS[k] = _VP_RR_STATS.get(k, 0) + 1
++    if n <= 3 or n % 200 == 0:
++        _vp_rr_log("%s group %d: %d so far (g %d, tokens %s, prompt %s)", key, group, n, g,
++                   request.num_tokens if request is not None else "-",
++                   request.num_prompt_tokens if request is not None else "-")
++
++
++def _vp_rr_attn_publish(manager: "SingleTypeKVCacheManager", request: "Request") -> None:
++    g = _vp_rr_point(request, manager.block_pool.hash_block_size, manager.block_size)
++    if not g or g % manager.block_size == 0:
++        return
++    blocks = manager.req_to_blocks.get(request.request_id) or []
++    bi = (g - 1) // manager.block_size
++    if bi >= len(blocks) or blocks[bi].is_null:
++        _vp_rr_count("attn-no-block", manager.kv_cache_group_id, g, request)
++        return
++    blk, pool = blocks[bi], manager.block_pool
++    if blk.block_hash is not None and blk.block_hash_num_tokens is not None and blk.block_hash_num_tokens < g:
++        # [VP-RRK] cache_partial_block would drop the block's shorter key (the prompt tail's), so a next prompt that
++        # does not repeat this reply would fall back to an earlier entry. Rows below that key are never rewritten by
++        # decode (attention and drafter KV are written once per position), so it stays valid: add g's key beside it.
++        h = make_block_hash_with_group_id(pool._get_partial_block_hash(request, g), manager.kv_cache_group_id)
++        pool._insert_block_hash(h, blk, num_tokens=g)
++        _vp_rr_count("attn-published-kept", manager.kv_cache_group_id, g, request)
++        return
++    h = pool.cache_partial_block(
++        request=request, block=blk, num_tokens=g,
++        kv_cache_group_id=manager.kv_cache_group_id, block_size=manager.block_size,
++    )
++    _vp_rr_count("attn-published" if h is not None else "attn-refused", manager.kv_cache_group_id, g, request)
++
++# [VP-XB] (DECISIONS 2026-12-09 XB) drafter tails past a decode-crossed block boundary. Under sparse retention the DFlash
++# drafter group caches only the blocks below the prompt's replay boundary (reachable_block_mask), so a block that fills
++# during decode never gets its key, and every next-turn hit stops at the previous prompt's tail: the decode-crossed
++# boundary state the Mamba groups keep (cache_blocks_on_free) and RR's entry at g are unreachable whenever the reply
++# crossed a 1,344 boundary (chain-70: 4 of 4 such pairs missed, 19 of 19 others hit). At free, register the drafter's
++# full blocks in [h + 1 - reach, h) for h = the latest decode-crossed boundary and (with RR) g, as cache_full_blocks
++# does for any full block. Drafter KV only steers proposals; the target verifies every token.
++_VP_XB = os.environ.get("VP_XB", "0") == "1"
++_VP_XB_LIVE = os.environ.get("VP_XB_LIVE", "")
++_VP_XB_STATE = {"t": -1.0, "on": _VP_XB, "mtime": None}
++
++
++def _vp_xb_on() -> bool:
++    if not _VP_XB_LIVE:
++        return _VP_XB
++    import json as _json
++    import time as _time
++
++    now = _time.monotonic()
++    if now - _VP_XB_STATE["t"] >= 0.5:
++        _VP_XB_STATE["t"] = now
++        try:
++            m = os.stat(_VP_XB_LIVE).st_mtime
++            if m != _VP_XB_STATE["mtime"]:
++                _VP_XB_STATE["mtime"] = m
++                with open(_VP_XB_LIVE) as f:
++                    on = bool(int(_json.load(f).get("xb", 0)))
++                if on != _VP_XB_STATE["on"]:
++                    _vp_rr_log("XB: drafter tails -> %s (%s)", "on" if on else "off", _VP_XB_LIVE)
++                _VP_XB_STATE["on"] = on
++        except Exception:
++            pass
++    return _VP_XB_STATE["on"]
++
++
++def _vp_xb_points(request: "Request", block_size: int, hash_block_size: int) -> list:
++    if request.status not in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
++        return []
++    pts = []  # [VP-XBG] no b point: the decode-crossed boundary state is not exact (XB verdict part 2)
++    if _VP_RR:
++        g = _vp_rr_point(request, hash_block_size, block_size)
++        # [VP-XBG3] only where RR publishes at g (not block-aligned): at g == b, RR publishes nothing, and drafter blocks
++        # up to b next to a suppressed b state left no common hit (DECISIONS 2026-12-09 XB-g2-S verdict)
++        if g and g % block_size:
++            pts.append(g)
++    return pts
++
++
++def _vp_xb_acts(request: "Request", hash_block_size: int, block_size: int) -> bool:
++    """[VP-XBG3] XB changes this request's caching only where RR publishes a non-aligned g; elsewhere stock (xb 0)."""
++    if not _VP_RR or not _vp_xb_on():
++        return False
++    g = _vp_rr_point(request, hash_block_size, block_size)
++    return bool(g and g % block_size)
++
++
++def _vp_xb_publish(manager: "SingleTypeKVCacheManager", request: "Request") -> None:
++    bs = manager.block_size
++    pool = manager.block_pool
++    pts = _vp_xb_points(request, bs, pool.hash_block_size)
++    if not pts:
++        return
++    reach = type(manager).sliding_window_reach(manager.manager_config)
++    blocks = manager.req_to_blocks.get(request.request_id) or []
++    num_hashed = len(request.block_hashes) * pool.hash_block_size
++    seen = set()
++    for h in pts:
++        lo = max(h + 1 - reach, 0) // bs if reach > 0 else 0
++        for j in range(lo, h // bs):
++            if j in seen:
++                continue
++            seen.add(j)
++            if j >= len(blocks) or blocks[j].is_null or (j + 1) * bs > num_hashed:
++                _vp_rr_count("xb-unbacked", manager.kv_cache_group_id, h, request)
++                continue
++            blk = blocks[j]
++            if blk.block_hash is not None and blk.block_hash_num_tokens == (j + 1) * bs:
++                continue
++            pool.cache_full_blocks(request=request, blocks=blocks, num_cached_blocks=j, num_full_blocks=j + 1,
++                                   block_size=bs, kv_cache_group_id=manager.kv_cache_group_id)
++            _vp_rr_count("xb-cached", manager.kv_cache_group_id, h, request)
++
+@@ -230,0 +392,2 @@
++        if _VP_RR:  # [VP-RR] the group table, once per manager
++            _vp_rr_log("group %d: %s, block size %d", kv_cache_group_id, type(self).__name__, self.block_size)
+@@ -1018,0 +1182,6 @@
++
++
++    def cache_blocks_on_free(self, request: Request) -> None:
++        # [VP-RR] the reply's partial block at g (exact type only: subclasses keep their own rules)
++        if _VP_RR and type(self) is FullAttentionManager and self.block_size > self.block_pool.hash_block_size:
++            _vp_rr_attn_publish(self, request)
+@@ -1369,0 +1539,12 @@
++    # [VP-PMU] (campaign 2, DECISIONS 2026-12-09 PMU-D): with
++    # VP_PMU_DFLASH=1 this drafter group takes fine-grained (sub-block) prefix
++    # hits, so --prefix-match-unit can be set with a DFlash drafter: the lookup
++    # extends into the first non-full block through its interior hash
++    # boundaries (as FullAttentionManager), the prompt-tail partial block is
++    # cached when backed, and a hit ending inside a backed block takes the base
++    # class's copy-on-write redirect. Drafter KV only steers which tokens are
++    # proposed; the target verifies every one, so outputs cannot change.
++    supports_fine_grained_hash_lookup: ClassVar[bool] = (
++        os.environ.get("VP_PMU_DFLASH", "0") == "1"
++    )
++
+@@ -1466 +1647,70 @@
+-        return max(num_required_blocks - num_held_blocks, 0)
++        # [VP-PMU] one block of headroom for a partial-hit copy-on-write.
++        cow = int(
++            self.supports_fine_grained_hash_lookup
++            and self.block_pool.hash_block_size < self.block_size
++        )
++        return max(num_required_blocks - num_held_blocks, 0) + cow
++
++    def _has_partial_local_hit(
++        self,
++        new_computed_blocks: Sequence[KVCacheBlock],
++        num_local_computed_tokens: int,
++    ) -> bool:
++        # [VP-PMU] a null tail entry (a block the drafter never reads) has
++        # nothing to copy.
++        return super()._has_partial_local_hit(
++            new_computed_blocks, num_local_computed_tokens
++        ) and not new_computed_blocks[-1].is_null
++
++    def cache_blocks(
++        self,
++        request: Request,
++        num_tokens: int,
++        retention_interval: int | None = None,
++        *,
++        replay_boundaries: Sequence[int],
++    ) -> None:
++        super().cache_blocks(
++            request,
++            num_tokens,
++            retention_interval=retention_interval,
++            replay_boundaries=replay_boundaries,
++        )
++        if not self.supports_fine_grained_hash_lookup:
++            return
++        if self.block_size == self.block_pool.hash_block_size:
++            return
++        # [VP-PMU] register the prompt tail's partial block (as
++        # FullAttentionManager._cache_partial_tail_block), when backed.
++        hash_block_size = self.block_pool.hash_block_size
++        boundary_tokens = min(
++            get_reusable_prefix_length(
++                request.num_prompt_tokens,
++                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
++                alignment_tokens=hash_block_size,
++            ),
++            len(request.block_hashes) * hash_block_size,
++        )
++        if boundary_tokens <= 0 or boundary_tokens > num_tokens:
++            return
++        if boundary_tokens % self.block_size == 0:
++            return
++        blocks = self.req_to_blocks[request.request_id]
++        block_idx = boundary_tokens // self.block_size
++        if block_idx >= len(blocks) or blocks[block_idx].is_null:
++            return
++        self.block_pool.cache_partial_block(
++            request=request,
++            block=blocks[block_idx],
++            num_tokens=boundary_tokens,
++            kv_cache_group_id=self.kv_cache_group_id,
++            block_size=self.block_size,
++        )
++
++    def cache_blocks_on_free(self, request: Request) -> None:
++        # [VP-RR] the reply's partial block at g, when still backed (drafter KV only steers proposals)
++        if _VP_RR and self.supports_fine_grained_hash_lookup and self.block_size > self.block_pool.hash_block_size:
++            _vp_rr_attn_publish(self, request)
++        # [VP-XB] full drafter blocks filled in decode, below the hit points the next turn can use
++        if self.enable_caching and _vp_xb_on():
++            _vp_xb_publish(self, request)
+@@ -1489 +1739,7 @@
+-        assert alignment_tokens % block_size == 0
++        fine_grained = (
++            cls.supports_fine_grained_hash_lookup
++            and alignment_tokens < block_size
++            and block_size % alignment_tokens == 0
++        )
++        if not fine_grained:
++            assert alignment_tokens % block_size == 0
+@@ -1498,0 +1755,8 @@
++        if fine_grained:
++            # [VP-PMU] raw hash-granularity list; a block-size view for the
++            # full-block scan below.
++            assert isinstance(block_hashes, Sequence)
++            fine_hashes = block_hashes
++            block_hashes = BlockHashListWithBlockSize(
++                fine_hashes, alignment_tokens, block_size
++            )
+@@ -1513,0 +1778,31 @@
++        if fine_grained:
++            # [VP-PMU] Extend into block `num_blocks` through its interior
++            # boundaries, longest first. Below `first_block` the drafter reads
++            # nothing, so such a block needs no cached content (null entry).
++            hit_length = num_blocks * block_size
++            scale = block_size // alignment_tokens
++            first_idx = num_blocks * scale
++            last_idx = min(
++                first_idx + scale - 1, max_length // alignment_tokens, len(fine_hashes)
++            )
++            for fine_idx in range(last_idx - 1, first_idx - 1, -1):
++                if num_blocks < first_block:
++                    tail = [block_pool.null_block] * len(kv_cache_group_ids)
++                else:
++                    tail = block_pool.get_cached_block(
++                        fine_hashes[fine_idx], kv_cache_group_ids
++                    )
++                    if not tail:
++                        continue
++                for computed, cached in zip(computed_blocks, tail):
++                    if num_blocks < len(computed):
++                        computed[num_blocks] = cached
++                    else:
++                        computed.append(cached)
++                hit_length = (fine_idx + 1) * alignment_tokens
++                break
++            hit_length -= hit_length % alignment_tokens
++            keep = cdiv(hit_length, block_size)
++            for computed in computed_blocks:
++                del computed[keep:]
++            return computed_blocks, hit_length
+@@ -1932,0 +2228,12 @@
++        # [VP-RR] one spare state block past the running one (ReplaySSM keeps none): the commit writes the grid-position
++        # state there. Capped at the worker's block-table width (cdiv(max_model_len, block_size), VP_RR_MAXLEN).
++        self._vp_rr_on = bool(
++            _VP_RR and params.enable_prefix_caching and self.num_speculative_blocks == 0 and _VP_RR_MAXLEN > 0
++            and self.block_size >= 2 * _VP_RR_UNIT
++        )
++        self._vp_rr_width = cdiv(_VP_RR_MAXLEN, self.block_size) if _VP_RR_MAXLEN > 0 else 0
++        if self._vp_rr_on:
++            self.num_speculative_blocks = 2 if _VP_RR_SPARES == 2 else 1
++        if _VP_RR:
++            _vp_rr_log("Mamba group %d: spare block %s (block size %d, width %d)", self.kv_cache_group_id,
++                       self._vp_rr_on, self.block_size, self._vp_rr_width)
+@@ -2266,0 +2574,2 @@
++            if self._vp_rr_on:  # [VP-RR] never past the worker's block-table width
++                num_required_blocks = min(num_required_blocks, self._vp_rr_width)
+@@ -2344,0 +2654,2 @@
++            if self._vp_rr_on:  # [VP-RR] never past the worker's block-table width
++                num_required_blocks = min(num_required_blocks, self._vp_rr_width)
+@@ -2574 +2885,33 @@
+-        if self.keep_decode_resume_state:
++        if self._vp_rr_on:  # [VP-RR] the spare block holds the state at g (written by the commit, vllm/vp_rr.py)
++            g = _vp_rr_point(request, self.block_pool.hash_block_size, self.block_size)
++            if g and g % self.block_size:
++                blocks = self.req_to_blocks.get(request.request_id) or []
++                col = (g - 1) // self.block_size + 1
++                if _VP_RR_SPARES == 2:  # [VP-RR2] parity spare (vllm/vp_rr.py)
++                    col += (g // _VP_RR_UNIT) % 2
++                if col < len(blocks) and not blocks[col].is_null and blocks[col].block_hash is None:
++                    h = self.block_pool.cache_partial_block(
++                        request=request, block=blocks[col], num_tokens=g,
++                        kv_cache_group_id=self.kv_cache_group_id, block_size=self.block_size,
++                    )
++                    _vp_rr_count("mamba-published" if h is not None else "mamba-refused", self.kv_cache_group_id, g,
++                                 request)
++                    if _VP_RR2_TRACE and h is not None:  # [VP-RR3] first Mamba group only
++                        if not _VP_RR2_TRACE_GROUP:
++                            _VP_RR2_TRACE_GROUP.append(self.kv_cache_group_id)
++                        if self.kv_cache_group_id == _VP_RR2_TRACE_GROUP[0]:
++                            last = request.num_tokens - 1
++                            _vp_rr_log("rr2-trace g %d last %d margin %d parity %d computed %d in_flight %d prompt %d", g,
++                                       last, int((last + _VP_RR_MARGIN) // _VP_RR_UNIT * _VP_RR_UNIT != g),
++                                       (g // _VP_RR_UNIT) % 2, request.num_computed_tokens,
++                                       getattr(request, "num_in_flight_tokens", -1), request.num_prompt_tokens)
++                else:
++                    _vp_rr_count("mamba-no-spare", self.kv_cache_group_id, g, request)
++            elif g == 0:
++                _vp_rr_count("skipped", self.kv_cache_group_id)
++        # [VP-XBG] with XB on, the drafter blocks below g also cover b, so the stock decode-crossed state at b would
++        # become reachable: do not publish it (it is not the state at b; DECISIONS 2026-12-09 XB verdict part 2).
++        if self.keep_decode_resume_state and self.enable_caching and _vp_xb_acts(
++                request, self.block_pool.hash_block_size, self.block_size):  # [VP-XBG3] only where XB registers
++            _vp_rr_count("xbg-b-suppressed", self.kv_cache_group_id, 0, request)
++        elif self.keep_decode_resume_state:

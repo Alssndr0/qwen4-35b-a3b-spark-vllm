@@ -1,5 +1,5 @@
 # New file in github.com/Alssndr0/qwen4-35b-a3b-spark-vllm (Apache-2.0), loaded by vLLM as vllm/campaign_w8_gemv.py; see PATCHES.md.
-"""(vp-w8dense-v5 = v4 + the KT3 hc rows in the mid-row table.) Campaign patch w8gemv-v3 (= v2 + measured GEMM launches; qwen4-35b-spark, DECISIONS W8G / W8G2): decode-size INT8 W8A16 GEMV for the c3l3 serve's
+"""(pf-w8 = vp-w8dense-v5 + prefill-chunk GEMM launches, bit-identical; vp-w8dense-v5 = v4 + the KT3 hc rows in the mid-row table.) Campaign patch w8gemv-v3 (= v2 + measured GEMM launches; qwen4-35b-spark, DECISIONS W8G / W8G2): decode-size INT8 W8A16 GEMV for the c3l3 serve's
 per-output-channel INT8 dense layers. Weight: plain row-major INT8 [N, K] (q = round(w / s), s = row absmax / 127),
 scale s as BF16-rounded fp32 [N] (the value GPTQ-Marlin's channelwise scale holds). INT8 -> BF16 is exact; the dot runs
 in fp32 (tl.dot, BF16 operands) and the scale multiplies the fp32 result, as Marlin's channelwise path does. Summation
@@ -111,6 +111,99 @@ def w8_gemm(x, q, s, bm: int = 128, bn: int = 128, bk: int = 64, warps: int = 8,
     _w8_gemm_kernel[grid](x, q, s, out, m, n, k, x.stride(0), q.stride(0), out.stride(0), BM=bm, BN=bn, BK=bk,
                           GROUP_M=8, num_warps=warps, num_stages=stages)
     return out
+
+
+# pf-w8 (prefill line, kernels/pf-w8): launches for more than GEMM_SMALL_M rows (prefill chunks). _w8_gemm_pf is
+# _w8_gemm_kernel with two changes that leave every stored value as it was: rows / columns past M / N load row /
+# column 0 instead of masked zeros (they are computed but never stored), and with K % BK == 0 (every dense shape) the K
+# masks go; GROUP_M (the tile swizzle) becomes a launch parameter. Same fp32 accumulation, same k-order in 16-wide
+# MMA steps, same single rounding of acc * s: bit-identical to w8_gemm (every launch tried in kernels/pf-w8 benches B
+# and C, the table below at 21 row counts in bench D).
+# Launch per (N, K) as (BM, BN, BK, warps, stages, GROUP_M), from kernels/pf-w8 benches B (search) and C (5 rotated
+# rounds): PF_LAUNCH_LOW up to PF_LOW_M rows, PF_LAUNCH above; shapes not listed keep the w8gemv-v3 launch.
+# Switches: VP_W8_PF=0 restores the old launches at start; PF["on"] can be flipped at run time (live A/B);
+# VP_W8_PF_EXTRA="12288x2048=128,128,32,4,4,16|..." (above PF_LOW_M) and VP_W8_PF_EXTRA_LOW (up to PF_LOW_M) add or
+# override entries.
+@triton.jit
+def _w8_gemm_pf(X, Q, S, Y, M, N, K, SX, SQ, SY, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                GROUP_M: tl.constexpr, EVEN_K: tl.constexpr):
+    pid = tl.program_id(0)
+    npm = tl.cdiv(M, BM)
+    npn = tl.cdiv(N, BN)
+    width = GROUP_M * npn
+    gid = pid // width
+    first = gid * GROUP_M
+    gsz = tl.minimum(npm - first, GROUP_M)
+    pm = first + (pid % width) % gsz
+    pn = (pid % width) // gsz
+    rm = pm * BM + tl.arange(0, BM)
+    rn = pn * BN + tl.arange(0, BN)
+    rmc = tl.where(rm < M, rm, 0)
+    rnc = tl.where(rn < N, rn, 0)
+    rk = tl.arange(0, BK)
+    xp = X + rmc[:, None].to(tl.int64) * SX + rk[None, :]
+    qp = Q + rnc[None, :].to(tl.int64) * SQ + rk[:, None]
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, K, BK):
+        if EVEN_K:
+            x = tl.load(xp)
+            w = tl.load(qp)
+        else:
+            x = tl.load(xp, mask=rk[None, :] + k0 < K, other=0.0)
+            w = tl.load(qp, mask=rk[:, None] + k0 < K, other=0)
+        acc += tl.dot(x, w.to(x.dtype))
+        xp += BK
+        qp += BK
+    s = tl.load(S + rn, rn < N, other=0.0)
+    acc = acc * s[None, :]
+    tl.store(Y + rm[:, None].to(tl.int64) * SY + rn[None, :], acc.to(Y.dtype.element_ty),
+             (rm[:, None] < M) & (rn[None, :] < N))
+
+
+def w8_gemm_pf(x, q, s, bm, bn, bk, warps, stages, group_m, out=None):
+    m, k = x.shape
+    n = q.shape[0]
+    if out is None:
+        out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
+    _w8_gemm_pf[grid](x, q, s, out, m, n, k, x.stride(0), q.stride(0), out.stride(0), BM=bm, BN=bn, BK=bk,
+                      GROUP_M=group_m, EVEN_K=(k % bk == 0), num_warps=warps, num_stages=stages)
+    return out
+
+
+PF_LOW_M = 2048
+# bench D (2b): up to 2048 rows GROUP_M 16 on the wide shapes (x1.17-1.21 at 1200 rows) and 64-row tiles on out / down;
+# from 3072 rows the PF_LAUNCH launches are as fast or faster on every shape.
+PF_LAUNCH_LOW = {(12288, 2048): (128, 128, 32, 4, 4, 16), (2048, 4096): (64, 128, 64, 4, 4, 8),
+                 (9856, 2048): (128, 128, 32, 4, 4, 16), (1024, 2048): (128, 128, 32, 4, 4, 4),
+                 (2048, 512): (64, 128, 64, 4, 4, 8), (10240, 2048): (128, 128, 32, 4, 4, 8)}
+PF_LAUNCH = {(12288, 2048): (128, 128, 32, 4, 4, 8), (2048, 4096): (128, 128, 32, 4, 4, 4),
+             (9856, 2048): (128, 128, 32, 4, 4, 8), (1024, 2048): (128, 128, 32, 4, 4, 4),
+             (2048, 512): (128, 128, 64, 4, 3, 4), (10240, 2048): (128, 128, 32, 4, 4, 8)}
+
+
+def _parse_pf(raw):
+    t = {}
+    for it in filter(None, raw.split("|")):
+        shp, v = it.split("=")
+        n_, k_ = (int(x) for x in shp.split("x"))
+        f = tuple(int(x) for x in v.split(","))
+        assert len(f) == 6, it
+        t[(n_, k_)] = f
+    return t
+
+
+import os as _os  # noqa: E402
+
+PF = {"on": _os.environ.get("VP_W8_PF", "1") != "0"}
+PF_LAUNCH.update(_parse_pf(_os.environ.get("VP_W8_PF_EXTRA", "")))
+PF_LAUNCH_LOW.update(_parse_pf(_os.environ.get("VP_W8_PF_EXTRA_LOW", "")))
+
+
+def _pf_launch(m, n, k):
+    if not PF["on"] or m <= GEMM_SMALL_M:
+        return None
+    return (PF_LAUNCH_LOW if m <= PF_LOW_M else PF_LAUNCH).get((n, k))
 
 
 # vp-w8dense-v3 (DECISIONS KT2, logs/kbench-w8gemm-vp.log 2026-12-05 18:3x): launches for 17..128 rows on the VP
@@ -233,6 +326,8 @@ def w8_linear(x, q, s, out=None):
             y = w8_wide(x2, q, s, mid[1], mid[2], mid[3], mid[4], out=out)
         else:
             y = w8_gemm(x2, q, s, mid[1], mid[2], mid[3], mid[4], mid[5], out=out)
+    elif (pf := _pf_launch(m, n, k)) is not None:  # pf-w8: prefill chunks, bit-identical to the branch below
+        y = w8_gemm_pf(x2, q, s, *pf, out=out)
     else:
         if m <= GEMM_SMALL_M:
             bm, bn, bk, w, st = GEMM_LAUNCH_SMALL.get((n, k), GEMM_DEFAULT_SMALL)

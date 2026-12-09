@@ -57,15 +57,143 @@
 +        else:  # [VP-PFC]
 +            self._vp_pfc_replay = None  # [VP-PFC]
 +            self._vp_cv1_pend = None  # [VP-CV1]
-@@ -2293,0 +2342 @@
+@@ -1518,0 +1567,111 @@
++    def _pf_cv_forward(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        """pf-v8 CV (kernels/pf-gdn, DECISIONS 2026-12-08): pure-prefill batches of more than 1024 rows run
++        in_proj_qkvz (our W8 GEMM, same tiles) with the GDN causal conv + SiLU + post-conv prep in its epilogue
++        (campaign_pf_gdn.qkvz_conv: K2 + K2b + K3, bitwise to in_proj_qkvz + gdn_prefill_conv in rung 1). The core
++        op then gets the kept raw rows as mixed_qkv (only the checkpoint exporter reads them) and takes q, k, v, g,
++        beta from self._pf_cv_post instead of calling gdn_prefill_conv. Anything outside the case rung 1 covered
++        returns None: today's path, op for op."""
++        import vllm.campaign_pf as _PF
++
++        if not _PF.cv_wanted():
++            return None
++        if (
++            self.gqa_interleaved_layout
++            or self._fused_gdn_gated_rms_norm is None
++            or self.enable_fused_gdn_spec_decode
++            or self.tp_size != 1
++            or self.conv1d.bias is not None
++            or self.activation not in ("silu", "swish")
++            or hidden_states.dtype != torch.bfloat16
++            or hidden_states.stride(-1) != 1
++            or torch.cuda.is_current_stream_capturing()
++        ):
++            return _PF.cv_skip("layer")
++        md = get_forward_context().attn_metadata
++        md = md.get(self.prefix) if isinstance(md, dict) else None
++        if not isinstance(md, GDNAttentionMetadata):
++            return _PF.cv_skip("metadata")
++        m = hidden_states.size(0)
++        qsl = md.non_spec_query_start_loc
++        if (
++            md.num_prefills == 0
++            or md.num_decodes != 0
++            or md.spec_sequence_masks is not None
++            or md.num_actual_tokens != m
++            or qsl is None
++            or qsl.numel() != md.num_prefills + 1
++            or md.has_initial_state is None
++            or md.non_spec_state_indices_tensor is None
++        ):
++            return _PF.cv_skip("batch")
++        lin = self.in_proj_qkvz
++        qm = getattr(lin, "quant_method", None)
++        qw, qs = getattr(lin, "weight", None), getattr(lin, "weight_scale", None)
++        hk, hv = self.num_k_heads, self.num_v_heads
++        if (
++            type(qm).__name__ != "CampaignW8Method"
++            or qw is None
++            or qs is None
++            or qw.dtype != torch.int8
++            or tuple(qw.shape) != ((2 * hk + 2 * hv) * 128, hidden_states.size(1))
++            or self.head_k_dim != 128
++            or self.head_v_dim != 128
++        ):
++            return _PF.cv_skip("weights")
++        conv_state = (
++            self.kv_cache[0]
++            if is_conv_state_dim_first()
++            else self.kv_cache[0].transpose(-1, -2)
++        )
++        conv_w = self.conv1d.weight.view(
++            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
++        )
++        qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
++        if not gdn_prefill_conv_supported(
++            hidden_states.new_empty((1, qkv_size)), conv_w, conv_state, self.head_k_dim, self.head_v_dim
++        ):
++            return _PF.cv_skip("conv")
++        ck = None
++        if md.checkpoint is not None:
++            ck = md.checkpoint.checkpoint_offsets
++            if ck.numel() != md.num_prefills:
++                return _PF.cv_skip("checkpoints")
++        ba, _ = self.in_proj_ba(hidden_states)
++        b, a = self.split_ba(ba)
++        q, k, v, z, g, beta, raw = _PF.cv_kernels().qkvz_conv(
++            hidden_states, qw, qs, conv_w, conv_state, qsl, md.non_spec_state_indices_tensor,
++            md.has_initial_state, a, b, self.A_log, self.dt_bias, nseq=md.num_prefills, ckpt_offsets=ck,
++            hk=hk, hv=hv, **_PF.cv_args(),
++            g_exp=self.gdn_prefill_backend == "flashinfer", beta_scale=self.beta_scale,
++        )
++        _PF.cv_count()
++        self._pf_cv_post = (q, k, v, g, beta)
++        core_attn_out = torch.empty(
++            (m, self.num_v_heads // self.tp_size, self.head_v_dim),
++            dtype=hidden_states.dtype,
++            device=hidden_states.device,
++        )
++        torch.ops.vllm.qwen_gdn_attention_core(
++            raw,
++            b,
++            a,
++            core_attn_out,
++            layer_name=_encode_layer_name(self.prefix),
++        )
++        assert self.__dict__.get("_pf_cv_post") is None, "pf-v8 CV: core op did not take the CV outputs"
++        out2d = core_attn_out.view(m, -1)
++        out_proj_input = self._fused_gdn_gated_rms_norm(
++            x=out2d,
++            z=z,
++            weight=self.norm.weight,
++            out=out2d,
++            out_proj=self.out_proj,
++            eps=self.norm.eps,
++            num_v_heads=self.num_v_heads // self.tp_size,
++            head_v_dim=self.head_v_dim,
++            norm_before_gate=self.norm.norm_before_gate,
++            activation=self.norm.activation,
++        )
++        output, _ = self.out_proj(out_proj_input)
++        return output
++
+@@ -1532,0 +1692,4 @@
++        if qkvz_input is None and num_tokens > 1024:  # pf-v8 CV (campaign_pf.cv_prefill decides, counts)
++            out = self._pf_cv_forward(hidden_states)
++            if out is not None:
++                return out
+@@ -2148 +2311,9 @@
+-        if (
++        pf_cv_post = self.__dict__.pop("_pf_cv_post", None)  # pf-v8 CV
++        if pf_cv_post is not None:
++            assert (
++                attn_metadata.num_prefills > 0
++                and attn_metadata.num_decodes == 0
++                and spec_sequence_masks is None
++            ), "pf-v8 CV outputs on a batch the CV path does not cover"
++            prefill_post_conv = pf_cv_post
++        elif (
+@@ -2293,0 +2465 @@
 +                cv1_globals,
-@@ -2297,0 +2347,5 @@
+@@ -2297,0 +2470,5 @@
 +            _cv1 = None  # [VP-CV1]
 +            if _VP_CV1:
 +                _cv1 = cv1_globals(ssm_state.device, self._vp_pfc_replay.shape[1]) + (
 +                    self._vp_cv1_pend,
 +                )
-@@ -2309 +2363,5 @@
+@@ -2309 +2486,5 @@
 -                replay_cache=self_kv_cache[2],
 +                replay_cache=(  # [VP-PFC]
 +                    self._vp_pfc_replay if _VP_PFC else self_kv_cache[2]

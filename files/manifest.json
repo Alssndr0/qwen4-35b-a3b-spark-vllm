@@ -6,7 +6,7 @@
    "path": "vllm/v1/worker/gpu/model_runner.py",
    "kind": "edit",
    "in": "cd497b5435cd4ef5641783b0df4d59911523cc6defa81d1d970ca5566db0e1d8",
-   "out": "3f65b4af6c913fb3d97e6254a888dbcae5ec71453a80c5d888d422d3bedfe070",
+   "out": "20ef0033e2a012c5562e937b791c89551b6a81185f565f1c90d1dbefd9a9b5b5",
    "diff": "files/edits/vllm/v1/worker/gpu/model_runner.py.diff"
   },
   {
@@ -18,7 +18,7 @@
   {
    "path": "vllm/campaign_w8_gemv.py",
    "kind": "new",
-   "out": "c8502b69b1d98e4e81478df5bb9eb799bea147bfcb65fc2d142181b57dad44ac",
+   "out": "995f2e48be90f5fda1dc25880f536dfca0bc0a799b079fc86bb41df42b791ef4",
    "file": "files/modules/vllm/campaign_w8_gemv.py"
   },
   {
@@ -45,21 +45,21 @@
    "path": "vllm/models/qwen4_exp/nvidia/model.py",
    "kind": "edit",
    "in": "9b5f3022997ee488afe10ac8899c06336b577c82ee381e5091608c05be664bcc",
-   "out": "a6c704318afa7fef868ff4752e9a6d22f3d2f97c8ae441da3fe05c0a8f4015d0",
+   "out": "eae81f142124f74f754acb9508a32bdeafa6f39bc201df10c67110bd92692f53",
    "diff": "files/edits/vllm/models/qwen4_exp/nvidia/model.py.diff"
   },
   {
    "path": "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
    "kind": "edit",
    "in": "886655bce8b7ac967cb4665c727c6aac5bb40327dfdcfab8bb58dd4fd9af6f3b",
-   "out": "440fb80db9b16bbe48c5c560ea3c2e79533c1542c59217c812f5380a741e58b9",
+   "out": "5a5e9f3874a1a1a14d5fe6780bef2ffb803130864b091aca2b74a967fc4f1181",
    "diff": "files/edits/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py.diff"
   },
   {
    "path": "vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py",
    "kind": "edit",
    "in": "b1886fd0bcbd41187a2ad243790774ef03b4d7b106e403f2ba2e73017c92619f",
-   "out": "1bbf5a070035025eed1562a468d6fb35d3d050cbd94bd3a2a2d2412f04c3afd5",
+   "out": "a52e7d0273486982a5d4c7f50ccf3aad0baa4a1088dd14b39f778aa2f66ad100",
    "diff": "files/edits/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py.diff"
   },
   {
@@ -78,7 +78,7 @@
    "path": "vllm/models/qwen4_exp/nvidia/hyperconnection.py",
    "kind": "edit",
    "in": "32927826670ec210d6fd2c8ed055067cf47b705436ec13109ed238313a217ac9",
-   "out": "3293ba4cd02c1343f9a72e7ff2b52c0beda77e5dccc6e9051754f0a352d1425c",
+   "out": "836187b981aac3f1f7ce685f50eb69c53494ef167fe9cced4446f017672adea9",
    "diff": "files/edits/vllm/models/qwen4_exp/nvidia/hyperconnection.py.diff"
   },
   {
@@ -127,6 +127,51 @@
    "kind": "new",
    "out": "e2dbcab8393c046b59954417a0a85c677b84b648a20b17cb9a29f9c6a5edb4c7",
    "file": "files/modules/vllm/vp_bcfree.py"
+  },
+  {
+   "path": "vllm/campaign_pf.py",
+   "kind": "new",
+   "out": "cf214babd6d9b29ed319050b4f335d8748a4debfe5f9afaea30e56ef97ed228d",
+   "file": "files/modules/vllm/campaign_pf.py"
+  },
+  {
+   "path": "vllm/campaign_pf_gdn.py",
+   "kind": "new",
+   "out": "18ae6cd4679e18d93f05588e51e0232aafb58a9de8461d4c9eac037670dd1087",
+   "file": "files/modules/vllm/campaign_pf_gdn.py"
+  },
+  {
+   "path": "vllm/campaign_humd.py",
+   "kind": "new",
+   "out": "40972d5b9ef18e0cda45cc57762b98072c0d3356b0402abe25171357428792a3",
+   "file": "files/modules/vllm/campaign_humd.py"
+  },
+  {
+   "path": "vllm/v1/core/single_type_kv_cache_manager.py",
+   "kind": "edit",
+   "in": "19d5a18dd317a20dfd27be33a8c506e479e2a14d5f9c08d6faacdf7cffe48ebb",
+   "out": "e5a6713ebf019a7a5a14b197a2468ca957d9f341d120841c23edd4a1a472470e",
+   "diff": "files/edits/vllm/v1/core/single_type_kv_cache_manager.py.diff"
+  },
+  {
+   "path": "vllm/v1/core/sched/scheduler.py",
+   "kind": "edit",
+   "in": "68c62516adbaad23cd4eb7e866c84f4f7a8cbe2a642b259d8fb0446f0d7dcd6d",
+   "out": "fa9b32a8981949c5860b03ace6fd7b4f1d670dbd557c4af41dc3a5e635637a04",
+   "diff": "files/edits/vllm/v1/core/sched/scheduler.py.diff"
+  },
+  {
+   "path": "vllm/v1/attention/backends/ple_recoverssm.py",
+   "kind": "edit",
+   "in": "2d6961a38a403c2dfc41a2a4b5e0850541ac6962bd0cd0af2f6818807787e745",
+   "out": "b4ee3eb4f1d6c6b9bdf5ba0b055601a971cc2a5212ebf1106b56146405832136",
+   "diff": "files/edits/vllm/v1/attention/backends/ple_recoverssm.py.diff"
+  },
+  {
+   "path": "vllm/vp_rr.py",
+   "kind": "new",
+   "out": "87df93c76f3ad929660eb57915a3bd513ac290372c7ef83cc64a0d08839cc6fc",
+   "file": "files/modules/vllm/vp_rr.py"
   }
  ]
 }

@@ -18,6 +18,16 @@ every file before and after. Each changed or new file starts with a one-line not
 mbx_sched.py, mbx_sidecar.py (files/modules/) and the matching hooks are a port of the layer-sliced prefill in
 https://github.com/Alssndr0/qwen38-flash-coder (Apache 2.0), by the same author as this repository.
 
+files/kernels/ holds CUDA sources that run.sh builds inside the image:
+- pf-silu/ and pf-silu2/: modified copies of vLLM's Marlin MoE kernel (csrc/moe/marlin_moe_wna16 at commit a24668bd,
+  Apache 2.0; Marlin by Elias Frantar, modified by Neural Magic, as the file headers state). The changed files say
+  what was changed. csrc/core/ and csrc/quantization/marlin/ are vLLM headers copied unchanged from the same commit.
+- pf-qsa/: src/cake_ecb46_kernel.orig.cu is FlashInfer's generated cake QSA NVFP4 kernel (Copyright FlashInfer team,
+  Apache 2.0), unchanged. src/pfqsa_g2_kernel.cu and src/pfqsa_g4_kernel.cu are modified copies of it, marked as such
+  at the top; the other files there are ours.
+The HUMD prefill item calls the humming library that ships in the image (humming-kernels 0.1.20,
+https://github.com/vllm-project/humming, Apache 2.0); none of its files is copied here.
+
 bench/speedcard.py is a Python port of the Decode bench of sparkDash (https://github.com/MiaAI-Lab/sparkDash),
 Copyright 2026 Mia's AI Lab, licensed under Apache 2.0. bench/sparkdash_prompts.json holds prompts copied from
 sparkDash's src/shared/llmPrompts.js at commit e6bf136.

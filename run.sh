@@ -5,6 +5,7 @@
 #   PREPARE_ONLY=1 ./run.sh      fetch and check only; touches no container
 #   DRY_RUN=1 ./run.sh           print the docker command; downloads and changes nothing
 #   PORT=8000 HOST=127.0.0.1     where the API listens (HOST=0.0.0.0 exposes it on your network)
+#   GPU_UTIL=0.80                share of memory the serve takes (lower leaves room for other apps; smaller KV pool)
 #   TARGET_DIR=/path DRAFT_DIR=/path   use model copies you already have (same revisions; checked by sha256)
 # Needs: docker with the NVIDIA runtime, about 75 GB of disk (45 GB models, a 27 GB image), and no other GPU job.
 set -euo pipefail
@@ -21,6 +22,7 @@ HOST="${HOST:-127.0.0.1}"
 NAME="${NAME:-qwen4-35b-a3b}"
 TARGET_DIR="${TARGET_DIR:-$K/models/Qwen4-35B-A3B-NVFP4}"
 DRAFT_DIR="${DRAFT_DIR:-$K/models/Qwen4-35B-A3B-Dflash2}"
+GPU_UTIL="${GPU_UTIL:-0.80}"
 CPUSET="${CPUSET:-5-9,15-19}"      # the GB10's ten Cortex-X925 cores; the other ten are slower A725 cores
 
 # The environment and server flags, exactly as benchmarked (PATCHES.md says what each one does).
@@ -61,12 +63,39 @@ ENVS=(
   -e VP_GV3=4
   -e 'VP_W8_MID_EXTRA=24:256x8192=gemm,16,32,256,4,4|2048x2048=wide,32,512,4,2|2048x6144=wide,32,256,8,3|2560x2048=wide,32,512,8,2;48:256x8192=gemm,16,32,256,4,4|2048x2048=wide,64,256,8,3|2048x6144=wide,64,256,8,3|2560x2048=wide,32,128,8,3'
   -e VP_BCFREE=verify
+  -e VP_PF=det,dpack,gnz,silu,hcf,qsa4,cv,w8pf,hcft,cv4,ske,qsalo,humd,wf,hg2,hg2t
+  -e VP_PF_LIVE=
+  -e VP_PF_DOWN=64,64,4,3
+  -e VP_PF_MIX=32,256,32,4,3
+  -e VP_PF_DET_BR=1
+  -e VP_PF_DET_WARPS=8
+  -e VP_PF_SILU_SO=/pfk/pf-silu/pf_marlin.so
+  -e VP_PF_QSA_DIR=/recipe/files/kernels/pf-qsa
+  -e PF_QSA_SO=/pfk/pf-qsa/libpfqsa.so
+  -e PF_QSA_SO_G4=/pfk/pf-qsa/libpfqsa_g4.so
+  -e VP_W8_PF=1
+  -e VP_PF_HCF2_MINM=512
+  -e VP_PF_CV4_T=2048
+  -e VP_PF_SKE_SO=/pfk/pf-silu2/pf_marlin2.so
+  -e 'VP_PF_HG2={"raster_group_m": 16}'
+  -e VP_PF_HG2_MINR=32768
+  -e 'VP_PF_HG2T=[[11008, 32000, {"raster_group_m": 4, "num_ctas_per_sm": 2, "num_stages": 2}], [32000, 98304, {"raster_group_m": 8, "num_ctas_per_sm": 2, "num_stages": 2}], [98304, 1073741824, {"raster_group_m": 16}]]'
+  -e VP_PF_QSA_LO=512
+  -e PF_QSA_MIN_ROWS=512
+  -e HUMMING_CACHE_DIR=/cache/humming
+  -e VP_PMU_DFLASH=1
+  -e VP_PMU_NOSPLIT=1
+  -e VP_RR=1
+  -e VP_RR_MAXLEN=300000
+  -e VP_JX=1
+  -e VP_RR_SPARES=2
+  -e VP_XB=1
 )
 ARGS=(
   --served-model-name qwen4-35b-a3b
   --trust-remote-code
   --max-model-len 300000
-  --gpu-memory-utilization 0.80
+  --gpu-memory-utilization "$GPU_UTIL"
   --engram-config '{"cpu_offload": false}'
   --kv-cache-dtype nvfp4
   --attention-config.indexer_kv_dtype fp8
@@ -85,11 +114,18 @@ ARGS=(
   --speculative-config '{"method":"dflash","model":"/models/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7,"rejection_sample_method":"block","draft_sample_method":"probabilistic","kv_cache_dtype":"bfloat16","attention_backend":"TRITON_ATTN"}'
   --use-replayssm
   --scheduler-cls mbx_sched.SmoothScheduler
+  --prefix-match-unit 64
+  --enable-scale-out
 )
 # Data files this recipe adds, mounted read-only where the measured serve had them.
 DATA=(
   -v "$K/files/data/hot49152_mix.pt:/draftvocab/hot49152_mix.pt:ro"
 )
+
+# This recipe's own CUDA kernels (files/kernels, see PATCHES.md) are built from source once, inside the image (its nvcc;
+# no GPU needed), into cache/kernels/<hash of their sources>, which the serve mounts read-only at /pfk.
+KH=$(cd "$K/files/kernels" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)
+KB="$K/cache/kernels/$KH"
 
 # The image's own entrypoint is replaced by files/apply.py: it checks the image's files by sha256, applies this recipe's
 # changes (files/edits, files/modules, listed in files/manifest.json), checks the results, then runs `vllm serve`.
@@ -98,12 +134,12 @@ CMD=(docker run -d --name "$NAME" --gpus all --ipc=host ${CPUSET:+--cpuset-cpus 
   -e FLASHINFER_WORKSPACE_BASE=/cache/flashinfer-workspace -e VLLM_CACHE_ROOT=/cache/vllm-cache "${ENVS[@]}"
   -v "$K/cache:/cache"
   -v "$TARGET_DIR:/models/Qwen4-35B-A3B-NVFP4:ro" -v "$DRAFT_DIR:/models/Qwen4-35B-A3B-Dflash2:ro"
-  -v "$K/files:/recipe/files:ro" "${DATA[@]}"
+  -v "$K/files:/recipe/files:ro" -v "$KB:/pfk:ro" "${DATA[@]}"
   --entrypoint python3 "$IMAGE" /recipe/files/apply.py
   /models/Qwen4-35B-A3B-NVFP4 --port 8000 "${ARGS[@]}")
 if [ -n "${DRY_RUN:-}" ]; then printf '%q ' "${CMD[@]}"; echo; exit 0; fi
 mkdir -p models cache
-# The prefill pacing policy (off; see PATCHES.md, Prefill pacing). The serve re-reads this file when it changes; edit the copy in
+# The prefill pacing policy (shipped on; see PATCHES.md, Prefill pacing). The serve re-reads this file when it changes; edit the copy in
 # cache/ to change it live. A new copy is written only when cache/ has none.
 [ -f cache/mbx-smooth.json ] || cp files/mbx-smooth.json cache/mbx-smooth.json
 
@@ -135,6 +171,22 @@ if [ ! -f "$STAMP" ]; then
 fi
 echo "· checking the image against this recipe's changes"
 docker run --rm -v "$K/files:/recipe/files:ro" --entrypoint python3 "$IMAGE" /recipe/files/apply.py --check
+kbuild() {  # NAME CMD...: runs CMD in the image with files/kernels/NAME at /k and cache/kernels/<hash>/NAME at /out
+  local name=$1; shift
+  mkdir -p "$KB/$name"
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e MAX_JOBS=1 -e TORCH_CUDA_ARCH_LIST=12.0 \
+    -v "$K/files/kernels/$name:/k:ro" -v "$KB/$name:/out" --entrypoint env "$IMAGE" "$@" > "$KB/$name/build.log" 2>&1 \
+    || { echo "✗ building $name failed; the log is $KB/$name/build.log"; exit 1; }
+}
+if [ ! -f "$KB/ok" ]; then
+  echo "· building this recipe's CUDA kernels (first run only, a few minutes)"
+  kbuild pf-silu PF_SILU_VARIANT=1 PF_BUILD_DIR=/out python3 -I /k/build_ext.py
+  kbuild pf-silu2 PF_SILU_VARIANT=1 PF_BUILD_DIR=/out python3 -I /k/build_ext.py
+  kbuild pf-qsa PF_QSA_BUILD=/tmp/pfqsa python3 -I -c 'import shutil, sys; sys.path.insert(0, "/k"); import pfqsa
+shutil.copy(pfqsa.build(), "/out/libpfqsa.so")
+shutil.copy(pfqsa.build(units=pfqsa.UNITS_G4, deps=pfqsa.DEPS_G4, name="libpfqsa_g4.so"), "/out/libpfqsa_g4.so")'
+  touch "$KB/ok"
+fi
 [ -z "${PREPARE_ONLY:-}" ] || { echo "· prepared"; exit 0; }
 
 cp_now=$(cat /proc/sys/vm/compaction_proactiveness 2>/dev/null || echo "?")

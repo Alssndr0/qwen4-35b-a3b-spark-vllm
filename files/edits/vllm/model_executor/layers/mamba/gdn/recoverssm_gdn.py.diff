@@ -2,9 +2,11 @@
 +++ b/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py
 @@ -0,0 +1 @@
 +# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
-@@ -16,0 +18 @@
+@@ -16,0 +18,3 @@
 +import os  # [VP-PFC]
-@@ -33,0 +36,38 @@
++
++from vllm import vp_rr as _vp_rr  # [VP-RR] reply reuse (vllm/vp_rr.py); inert unless VP_RR=1
+@@ -33,0 +38,38 @@
 +# [VP-PFC] VP_PFC=1: replay records are row-indexed scratch owned by each GDN layer
 +# (`_vp_pfc_replay`, [max_num_seqs, HV, spec_query_len, V + K + 1] fp32) instead of
 +# a tensor in the KV-cache page indexed by the checkpoint block. Row = spec row of
@@ -43,7 +45,7 @@
 +        g = _CV1_GLOBALS["g"] = (par, prev)
 +    return g
 +
-@@ -37,0 +78,139 @@
+@@ -37,0 +80,139 @@
 +
 +@triton.jit
 +def _vp_gv4_load(  # [VP-GV4] the raw inputs of window token t (the stock loads, same masks)
@@ -183,24 +185,24 @@
 +        # the decay as multiplied here, so the commit replays this exact float
 +        tl.store(rec + (V + K) * stride_replay_dim, decay, mask=rv)
 +    return state
-@@ -72,0 +252,5 @@
+@@ -72,0 +254,5 @@
 +    replay_rows,  # [VP-PFC] rows of a row-indexed record buffer
 +    cv1_par_ptr,  # [VP-CV1] parity this step's records go to (device scalar)
 +    cv1_prev_row_ptr,  # [VP-CV1] per spec row: its row in the previous commit step, or -1
 +    cv1_pend_ptr,  # [VP-CV1] this layer's pending table [2, replay_rows, 2] int32 (count, source block)
 +    stride_replay_par,  # [VP-CV1] record stride between the two parities
-@@ -80,0 +265,3 @@
+@@ -80,0 +267,3 @@
 +    REPLAY_BY_ROW: tl.constexpr = False,  # [VP-PFC]
 +    CV1: tl.constexpr = False,  # [VP-CV1]
 +    LOOP_MODE: tl.constexpr = 0,  # [VP-GV3]
-@@ -113,0 +301,6 @@
+@@ -113,0 +303,6 @@
 +    # [VP-PFC] row mode: the record of spec row pid_b, not of its checkpoint block
 +    rec_idx = state_idx
 +    rec_ok = pid_b >= 0
 +    if REPLAY_BY_ROW:
 +        rec_idx = pid_b.to(tl.int64)
 +        rec_ok = pid_b < replay_rows
-@@ -115,23 +308,57 @@
+@@ -115,23 +310,57 @@
 -        replay_ptr + state_idx * stride_replay_block + pid_hv * stride_replay_head
 -    )
 -    for t in tl.static_range(SPEC_QUERY_LEN):
@@ -281,7 +283,7 @@
 +                    tl.float32
 +                )
 +                + dt_bias
-@@ -139,11 +366,4 @@
+@@ -139,11 +368,4 @@
 -            + dt_bias
 -        )
 -        sp = tl.where(
@@ -297,7 +299,7 @@
 +                softplus_beta * x <= softplus_threshold,
 +                (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
 +                x,
-@@ -151,22 +371,46 @@
+@@ -151,22 +373,46 @@
 -        )
 -        if USE_QK_L2NORM:
 -            q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
@@ -366,11 +368,11 @@
 +            else:
 +                if t < query_len:
 +                    state = _vp_gv4_compute(t, query_len, bos, state, qr, kr, vr, ar, br, out_ptr, rec_base, rec_ok, stride_out_token, stride_replay_pos, stride_replay_dim, pid_hv, pid_v, offs_k, offs_v, mask_k, mask_v, neg_A, dt_bias, scale, softplus_beta, softplus_threshold, K, V, USE_QK_L2NORM)
-@@ -193,0 +438,3 @@
+@@ -193,0 +440,3 @@
 +    replay_by_row: bool = False,  # [VP-PFC]
 +    cv1: tuple | None = None,  # [VP-CV1] (par, prev_row, pend) with replay_cache = this parity's view [2, rows, ...]
 +    loop_mode: int | None = None,  # [VP-GV3] None: VP_GV3
-@@ -238,0 +486,8 @@
+@@ -238,0 +488,8 @@
 +    _par_stride = 0  # [VP-CV1]
 +    if cv1 is not None:  # [VP-CV1] replay_cache [2, rows, HV, spec_query_len, V + K + 1]
 +        _require(replay_by_row and replay_cache.ndim == 5 and replay_cache.shape[0] == 2,
@@ -379,32 +381,32 @@
 +        replay_cache = replay_cache[0]
 +    if replay_by_row:  # [VP-PFC] [rows, HV, spec_query_len, V + K + 1]
 +        _rec = (replay_cache.shape[0], *_rec[1:])
-@@ -282,0 +538,5 @@
+@@ -282,0 +540,5 @@
 +    global _VP_GV3_LOGGED  # [VP-GV3]
 +    if _VP_GV3 and not _VP_GV3_LOGGED:
 +        _VP_GV3_LOGGED = True
 +        import logging
 +        logging.getLogger("vllm").info("[VP-GV3] GDN verify token loop mode %d", _VP_GV3)
-@@ -318,0 +579,5 @@
+@@ -318,0 +581,5 @@
 +        replay_cache.shape[0],  # [VP-PFC]
 +        cv1[0] if cv1 is not None else replay_cache,  # [VP-CV1] (unused unless CV1)
 +        cv1[1] if cv1 is not None else replay_cache,
 +        cv1[2] if cv1 is not None else replay_cache,
 +        _par_stride,
-@@ -326,0 +592,3 @@
+@@ -326,0 +594,3 @@
 +        REPLAY_BY_ROW=replay_by_row,  # [VP-PFC]
 +        CV1=cv1 is not None,  # [VP-CV1]
 +        LOOP_MODE=_VP_GV3 if loop_mode is None else loop_mode,  # [VP-GV3]
-@@ -353,0 +622,4 @@
+@@ -353,0 +624,4 @@
 +    replay_rows,  # [VP-PFC]
 +    cv1_par_ptr,  # [VP-CV1]
 +    cv1_pend_addrs_ptr,  # [VP-CV1] per layer: its pending table [2, replay_rows, 2] int32
 +    stride_replay_par,  # [VP-CV1]
-@@ -359,0 +632,3 @@
+@@ -359,0 +634,3 @@
 +    REPLAY_BY_ROW: tl.constexpr = False,  # [VP-PFC]
 +    CV1: tl.constexpr = False,  # [VP-CV1]
 +    FLUSH: tl.constexpr = False,  # [VP-CV1] fold pending rows of the previous parity (cv1_flush)
-@@ -370,9 +645,32 @@
+@@ -370,9 +647,32 @@
 -    src = tl.load(state_indices_ptr + pid_b * stride_si).to(tl.int64)
 -    if src <= null_block_id:
 -        return
@@ -446,7 +448,7 @@
 +            return
 +        if final_idx <= null_block_id:
 +            return
-@@ -395 +693,10 @@
+@@ -395 +695,10 @@
 -    rec_base = replay_ptr + src * rbs + pid_h * stride_replay_head
 +    rec_idx = src
 +    if REPLAY_BY_ROW:  # [VP-PFC] the verify wrote this spec row's record by row
@@ -458,16 +460,16 @@
 +    rec_base = replay_ptr + rec_idx * rbs + pid_h * stride_replay_head
 +    if CV1:  # [VP-CV1]
 +        rec_base += par * stride_replay_par
-@@ -442,0 +750,4 @@
+@@ -442,0 +752,4 @@
 +    replay_by_row: bool = False  # [VP-PFC]
 +    cv1_par: torch.Tensor | None = None  # [VP-CV1] device parity scalar
 +    cv1_pend_addrs: torch.Tensor | None = None  # [VP-CV1] per-layer pending tables
 +    cv1_par_stride: int = 0  # [VP-CV1]
-@@ -453,0 +765,3 @@
+@@ -453,0 +767,3 @@
 +        replay_by_row: bool = False,  # [VP-PFC]
 +        cv1_pends: Sequence[torch.Tensor] | None = None,  # [VP-CV1]
 +        cv1_par: torch.Tensor | None = None,  # [VP-CV1]
-@@ -461,0 +776,8 @@
+@@ -461,0 +778,8 @@
 +        cv1_par_stride = 0  # [VP-CV1] two-parity buffers: keep parity 0's view, pass the parity stride
 +        if cv1_pends is not None:
 +            _require(replay_by_row and cv1_par is not None and len(cv1_pends) == len(replays)
@@ -476,16 +478,16 @@
 +            cv1_par_stride = replays[0].stride(0)
 +            _require(all(r.stride(0) == cv1_par_stride for r in replays), "[VP-CV1] replay strides differ")
 +            replays = [r[0] for r in replays]
-@@ -474,0 +797,3 @@
+@@ -474,0 +799,3 @@
 +        if replay_by_row:  # [VP-PFC] row-indexed records, one row per spec row
 +            _rec = (replays[0].shape[0], *_rec[1:])
 +            _require(_rec[0] >= max_num_reqs, "row replay buffer is short")
-@@ -527,0 +853,4 @@
+@@ -527,0 +855,4 @@
 +            replay_by_row,  # [VP-PFC]
 +            cv1_par,  # [VP-CV1]
 +            addr(list(cv1_pends)) if cv1_pends is not None else None,
 +            cv1_par_stride,
-@@ -536,2 +865,32 @@
+@@ -536,2 +867,32 @@
 -        if any(len(layer.kv_cache) != 3 for layer in layers):
 -            raise ValueError("GDN RecoverSSM pages must contain conv, state and replay")
 +        by_row = _VP_PFC  # [VP-PFC]
@@ -520,20 +522,52 @@
 +                    "GDN RecoverSSM pages must contain conv, state and replay"
 +                )
 +            replays = [layer.kv_cache[2] for layer in layers]
-@@ -541 +900 @@
+@@ -541 +902 @@
 -            [layer.kv_cache[2] for layer in layers],
 +            replays,  # [VP-PFC]
-@@ -544,0 +904 @@
+@@ -544,0 +906 @@
 +            replay_by_row=by_row,  # [VP-PFC]
-@@ -683,0 +1044,4 @@
+@@ -631,0 +994,10 @@
++        # [VP-RR] the state at the largest hash-grid position this window crosses goes to the request's spare block
++        # (vllm/vp_rr.py); planned from the same inputs, written before the final fold can overwrite the source.
++        _rr = _vp_rr.ON and block_table is not None and commit_conv
++        if _rr:
++            if getattr(self, "_rr_idx", None) is None:
++                self._rr_idx = torch.empty_like(self.commit_lens)
++                self._rr_len = torch.empty_like(self.commit_lens)
++            _vp_rr.plan(self._rr_idx, self._rr_len, num_accepted_tokens, request_indices, state_indices,
++                        query_start_loc, block_table, num_computed_tokens, mamba_block_size, NULL_BLOCK_ID,
++                        self.spec_query_len)
+@@ -633,0 +1006,5 @@
++            if _rr:  # [VP-RR] before the compaction, which may move the window inside the source block
++                _vp_rr.conv(self.conv_states[0], self.conv_state_base_addrs, self.conv_state_block_strides,
++                            self.conv_state_dim_strides, self.conv_state_token_strides, state_indices,
++                            self._rr_idx, self._rr_len, NULL_BLOCK_ID, self.conv_states[0].shape[1],
++                            self.conv_history_len, num_layers)
+@@ -683,0 +1061,4 @@
 +            rr.shape[0],  # [VP-PFC] replay_rows
 +            self.cv1_par if self.cv1_par is not None else rr,  # [VP-CV1] (unused unless CV1)
 +            self.cv1_pend_addrs if self.cv1_pend_addrs is not None else self.replay_base_addrs,
 +            self.cv1_par_stride,
-@@ -696,0 +1061,2 @@
+@@ -685,0 +1067,14 @@
++        if _rr:  # [VP-RR] fold the window's first rr_len records from the source state into the spare block
++            _commit_gdn_state_kernel[grid](
++                *args[:9], self._rr_idx, self._rr_len, *args[11:],
++                K=K,
++                V=V,
++                BK=BK,
++                BV=BV,
++                NUM_HEADS=HV,
++                BOUNDARY=True,
++                REPLAY_BY_ROW=self.replay_by_row,
++                CV1=self.cv1_pend_addrs is not None,
++                num_warps=4,
++                num_stages=2,
++            )
+@@ -696,0 +1092,2 @@
 +                REPLAY_BY_ROW=self.replay_by_row,  # [VP-PFC]
 +                CV1=self.cv1_pend_addrs is not None,  # [VP-CV1]
-@@ -701,2 +1067,20 @@
+@@ -701,2 +1098,20 @@
 -
 -__all__ = ["GDNRecoverSSMCommitContext", "gdn_recoverssm_verify"]
 +    def cv1_flush(self, rows: torch.Tensor) -> None:  # [VP-CV1]

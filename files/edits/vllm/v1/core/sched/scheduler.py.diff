@@ -1,0 +1,71 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/core/sched/scheduler.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -1,0 +3 @@
++# Modified (pf-ck: VP-CK live chunk cap) by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from patches/pf-pmu2 (vllm/v1/core/sched/scheduler.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image).
+@@ -2,0 +5 @@
++import os
+@@ -100,0 +104,46 @@
++# [VP-CK] (campaign 2, DECISIONS 2026-12-09 CK pre-registration): live prefill chunk cap for probe builds.
++# The boot value (max-num-batched-tokens) sizes every buffer; VP_CK_LIVE=<json file> {"cap": N} lowers the per-step
++# token budget to min(boot value, N). Unset: inert.
++_CK_LIVE = os.environ.get("VP_CK_LIVE", "")
++_CK = {"t": -1.0, "cap": None, "jx": os.environ.get("VP_JX", "0") == "1", "jx_stop": 0, "jx_skip": 0}
++
++
++def _ck_apply(sched) -> None:
++    if not _CK_LIVE:
++        return
++    import json as _json
++    boot = getattr(sched, "_ck_boot", None)
++    if boot is None:
++        boot = sched._ck_boot = sched.max_num_scheduled_tokens
++        logger.info("VP-CK: live chunk cap from %s (boot budget %d)", _CK_LIVE, boot)
++    now = time.monotonic()
++    if now - _CK["t"] >= 0.25:
++        _CK["t"] = now
++        jx = _CK["jx"]
++        try:
++            with open(_CK_LIVE) as f:
++                d = _json.load(f)
++            c = int(d.get("cap", 0))
++            jx = bool(int(d.get("jx", int(jx))))
++        except Exception:  # missing or partial file: keep the current cap and jx
++            c = _CK["cap"] or 0
++        if c != _CK["cap"]:
++            logger.info("VP-CK: chunk cap -> %d (boot budget %d)", min(boot, c) if c > 0 else boot, boot)
++        if jx != _CK["jx"]:
++            logger.info("VP-JX: junction skip -> %s (stops %d, skips %d so far)", jx, _CK["jx_stop"], _CK["jx_skip"])
++        _CK["cap"], _CK["jx"] = c, jx
++    c = _CK["cap"] or 0
++    sched.max_num_scheduled_tokens = min(boot, c) if c > 0 else boot
++
++
++def _jx_skip(start: int, stop: int, end: int, block_size: int) -> bool:
++    """[VP-JX] (DECISIONS 2026-12-09 JX): a junction stop that would split a warm turn's prefill (the chunk starts
++    after a hit, the junction is at most one block past it) is skipped when JX is on. Logged either way."""
++    if not (start < stop < end):
++        return False
++    skip = _CK["jx"] and start > 0 and stop - start <= block_size
++    _CK["jx_skip" if skip else "jx_stop"] += 1
++    logger.info("VP-JX: junction %d (start %d, end %d): %s (stops %d, skips %d)", stop, start, end,
++                "skip" if skip else "stop", _CK["jx_stop"], _CK["jx_skip"])
++    return skip
++
+@@ -648,0 +698,5 @@
++        # [VP-PMU] (campaign 2, DECISIONS 2026-12-09 PMU-D2): with
++        # VP_PMU_NOSPLIT=1 the hash-grid tail checkpoint is taken only when the
++        # backend exports it inside the chunk; no extra chunk is scheduled for it
++        # (on this MoE a small extra forward costs ~25-45 ms, more than the
++        # recompute it saves the next turn on average).
+@@ -655 +709,3 @@
+-            if self.mamba_partial_cache_hit and not use_internal_checkpoint
++            if self.mamba_partial_cache_hit
++            and not use_internal_checkpoint
++            and os.environ.get("VP_PMU_NOSPLIT", "0") != "1"
+@@ -686 +742 @@
+-            junction_stop if start < junction < end else 0,
++            junction_stop if start < junction < end and not _jx_skip(start, junction_stop, end, block_size) else 0,
+@@ -728,0 +785 @@
++        _ck_apply(self)  # [VP-CK]

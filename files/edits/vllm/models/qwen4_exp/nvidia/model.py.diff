@@ -11,10 +11,14 @@
 +# (row-indexed scratch in the layer, see qwen_gdn_linear_attn.py), so the Mamba page
 +# fits the 1344-token attention page again and prefix hits stay on the 1344 grid.
 +_VP_PFC = os.environ.get("VP_PFC", "0") == "1"  # [VP-PFC]
-@@ -106,0 +115,34 @@
+@@ -106,0 +115,38 @@
 +# [VP-SL] layer-sliced prefill (patches/vp-slice-v1/mbx_sidecar.py, ported from the qwen38-flash-coder kit): with
 +# MBX_SIDECAR=1 the worker runs a newcomer's prompt chunk a few decoder layers per engine step while other requests
 +# decode. Off (MBX_SIDECAR unset) this module behaves exactly as their file.
++_PF = None  # pf-v1/v2: exact prefill items (VP_PF); pf-v5: TAPS (lines marked [pf-v5 TAPS], diagnostic)
++if os.environ.get("VP_PF"):
++    import vllm.campaign_pf as _PF
++    _PF.late_install()  # pf-v2: QSA dump hook (needs .qsa, imported above)
 +_MBX_SLICE = None
 +if __import__("os").environ.get("MBX_SIDECAR", "0") == "1":
 +    try:
@@ -46,12 +50,93 @@
 +        )
 +    raise TypeError(f"[VP-SL] cannot stash a pending block output of type {type(x).__name__}")
 +
-@@ -639,0 +682,4 @@
+@@ -314,0 +361,4 @@
++            if _PF is not None and "gnz" in _PF._AVAIL:  # pf-v2 GNZ: gated norm reads z strided at prefill
++                import functools
++                self.linear_attn._fused_gdn_gated_rms_norm = functools.partial(
++                    _PF.gnz_norm, self.linear_attn.norm)
+@@ -378,0 +429 @@
++        crop_rows: torch.Tensor | None = None,  # pf-v1 PF1: rows whose MLP half runs (last layer)
+@@ -381,0 +433,3 @@
++        _t = _PF.tap if (_PF is not None and _PF._TAP["on"]) else None  # [pf-v5 TAPS]
++        if _t is not None:
++            _t("in.res", hidden_states)
+@@ -393,0 +448,4 @@
++            if _t is not None:  # [pf-v5 TAPS]
++                _t("ple.in", hidden_states)
++                _t("ple.ngram_context", ngram_context)
++                _t("ple.qsl", query_start_loc)
+@@ -399,0 +458,2 @@
++            if _t is not None:  # [pf-v5 TAPS]
++                _t("ple.out", hidden_states)
+@@ -407,0 +468,4 @@
++        if _t is not None:  # [pf-v5 TAPS]
++            _t("hca.res", hidden_states)
++            _t("hca.bin", block_input)
++            _t("hca.inj", injection)
+@@ -424,0 +489,2 @@
++        if _t is not None:  # [pf-v5 TAPS]
++            _t("attn.out", attn_out)
+@@ -426,0 +493,7 @@
++        if crop_rows is not None:
++            # pf-v1 PF1 (DECISIONS 2026-12-08 18:20): only the rows the runner reads logits from need the MLP half of
++            # the last layer; attention above ran for every row (K/V and indexer caches).
++            hidden_states = hidden_states.index_select(0, crop_rows)
++            attn_out = attn_out.index_select(0, crop_rows)
++            if injection is not None:
++                injection = injection.index_select(0, crop_rows)
+@@ -429,0 +503,4 @@
++        if _t is not None:  # [pf-v5 TAPS]
++            _t("hcm.res", hidden_states)
++            _t("hcm.bin", block_input)
++            _t("hcm.inj", injection)
+@@ -443,0 +521,2 @@
++        if _t is not None:  # [pf-v5 TAPS]
++            _t("mlp.out", mlp_out)
+@@ -596,0 +676,2 @@
++        if _PF is not None:  # [pf-v5 TAPS] module output hooks (only with VP_PF_TAPS=1)
++            _PF.taps_register(self)
+@@ -639,0 +721,5 @@
++        _pf_rows = _PF.crop_rows() if _PF is not None else None  # pf-v1 PF1: popped every forward (never stale)
 +        if _MBX_SLICE is not None and _MBX_SLICE["on"]:  # [VP-SL]
 +            return self._forward_slice(
 +                input_ids, positions, inputs_embeds, query_start_loc, ngram_context, deepstack_input_embeds
 +            )
-@@ -767,0 +814,88 @@
+@@ -666,0 +753,5 @@
++        _tp = _PF is not None and _PF.taps_begin(full_num_tokens, input_ids, positions)  # [pf-v5 TAPS]
++        if _tp:
++            _PF.tap("emb", hidden_states)
++            _PF.tap("qsl", query_start_loc)
++            _PF.tap("ngram_context", ngram_context)
+@@ -668,0 +760,5 @@
++        if _pf_rows is not None and (self.use_hc_sequence_parallel or not get_pp_group().is_last_rank
++                                     or deepstack_input_embeds is not None or self._mtp_hidden_buffer is not None
++                                     or (self.end_layer - 1) in _mbx_taps
++                                     or _pf_rows.numel() >= full_num_tokens):
++            _pf_rows = None
+@@ -682,0 +779,2 @@
++            if _tp:  # [pf-v5 TAPS]
++                _PF.tap_layer(layer_idx)
+@@ -698,0 +797 @@
++                crop_rows=_pf_rows if layer_idx == self.end_layer - 1 else None,  # pf-v1 PF1
+@@ -724,0 +824,3 @@
++                if _tp:  # [pf-v5 TAPS]
++                    _PF.tap("deepstack", deepstack_embed)
++                    _PF.tap("deepstack.res", hidden_states)
+@@ -741,0 +844,4 @@
++        if _pf_rows is not None:  # pf-v1 PF1: back to one row per token; only the logits rows are read
++            _pf_full = sample_hidden_states.new_zeros(full_num_tokens, sample_hidden_states.shape[1])
++            _pf_full.index_copy_(0, _pf_rows, sample_hidden_states)
++            sample_hidden_states = _pf_full
+@@ -765,0 +872,7 @@
++        if _tp:  # [pf-v5 TAPS]
++            _PF.tap_layer(None)
++            _PF.tap("fin.multi", multi_hidden)
++            _PF.tap("fin.sample", sample_hidden_states)
++            for _i, _a in enumerate(_mbx_aux):
++                _PF.tap(f"aux{_i}", _a)
++            _PF.taps_end()
+@@ -767,0 +881,90 @@
 +        return sample_hidden_states
 +
 +    def _forward_slice(  # [VP-SL] whole method
@@ -121,6 +206,8 @@
 +                hidden_states = hidden_states + deepstack_embed
 +        del last_layer
 +        if hi < n_layers:
++            if _PF is not None:  # [VP-SL] K1W: finish a deferred routed sum before the stash copies block_output
++                _PF.wf_flush()
 +            st["h"] = hidden_states.clone()
 +            st["bo"] = _vpsl_clone(block_output)
 +            st["inj"] = injection.clone() if injection is not None else None
@@ -140,11 +227,17 @@
 +        st["aux"] = {}
 +        if aux:  # forward() returns the taps in layer order, which sorted() reproduces
 +            return sample_hidden_states, aux
-@@ -967 +1101 @@
+@@ -967 +1170 @@
 -        if rssm:  # replay record, fp32
 +        if rssm and not _VP_PFC:  # replay record, fp32  # [VP-PFC]
-@@ -997,2 +1131,2 @@
+@@ -997,2 +1200,2 @@
 -        if cls._uses_gdn_recoverssm(
 -            vllm_config
 +        if (
 +            cls._uses_gdn_recoverssm(vllm_config) and not _VP_PFC  # [VP-PFC]
+@@ -1070 +1273,4 @@
+-        return self.logits_processor(self.lm_head, hidden_states)
++        logits = self.logits_processor(self.lm_head, hidden_states)
++        if _PF is not None and _PF._TAP["logits_left"] > 0:  # [pf-v5 TAPS]
++            _PF.tap_logits(hidden_states, logits)
++        return logits
