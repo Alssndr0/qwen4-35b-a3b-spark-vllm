@@ -238,4 +238,4 @@ kernel and the pruned draft vocabulary change only what is proposed. Every draft
 against the target's own distribution.
 
 **Changes the target's numerics:** the INT8 weights (`VP_W8_DENSE`, `VP_W8_LMHEAD`, `VP_W8_HC`). The whole stack's
-next-token drift and task scores are in the README, [Quality](README.md#quality).
+next-token drift is in the README, [Quality](README.md#quality).
