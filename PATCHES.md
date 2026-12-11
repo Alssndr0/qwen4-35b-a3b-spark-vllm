@@ -67,6 +67,9 @@ Everything in their `recipe.yaml` (commit `a04ddda`) is kept: the same image, fl
 | `VP_RR`, `VP_RR_MAXLEN`, `VP_RR_SPARES` | 1, 300000, 2 | Reply reuse ([Agent follow-up turns](#agent-follow-up-turns-reply-reuse)) [RR, RR2]. |
 | `VP_JX` | 1 | A follow-up turn's prompt is computed as one chunk instead of being stopped at the old cache junction [JX]. |
 | `VP_XB` | 1 | The drafter's blocks of a reply that crossed a page boundary are cached too [XB-g3]. |
+| `VP_COPY_MIN` | 5 | Copy drafts: when at least this many last tokens of a request occurred earlier in its own prompt or output, what followed them may be verified instead of the drafter's drafts ([Copy drafts and confidence cutoff](#copy-drafts-and-confidence-cutoff)) [CD]. |
+| `VP_CUT_TAU` | `0.09,4:0.15` | Confidence cutoff: drafts whose predicted chance of being reached and accepted is below 0.09 (0.15 from 4 running requests) are not verified [CC]. |
+| `MBX_DEPTH_DEMOTE`, `MBX_DEPTH_CEIL` | `0,0`, `[4 -> 7, 8 -> 7]` | Theirs are `8,4` and `[4 -> 6, 8 -> 5]`. Their draft-length controller no longer shortens the blocks: it would count withdrawn drafts as rejections, and the cutoff decides per request and per step instead [CC]. |
 | `--enable-scale-out` | | Registers vLLM's token-in route `/inference/v1/generate`, which our cache probes used during tuning. Serving through `/v1` is unchanged. |
 
 ## Engine files
@@ -82,7 +85,9 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 | `vllm/campaign_pf_gdn.py` | new | | The GDN in-projection GEMM with the causal convolution in its epilogue [CV, CV4]. |
 | `vllm/campaign_humd.py` | new | | The routed experts' down projection on the image's humming kernel, with Marlin's epilogue rebuilt around it [HUMD, HG2]. |
 | `vllm/vp_rr.py` | new | | Reply reuse: where a reply's state is written and when it is published [RR]. |
-| `vllm/v1/worker/gpu/model_runner.py` | edit | +15 | Calls the INT8 conversion once the drafter has loaded, and installs the prefill items. |
+| `vllm/v1/worker/gpu/model_runner.py` | edit | +32, -1 | Calls the INT8 conversion once the drafter has loaded, installs the prefill items, and calls the draft policy: after the drafter, and around the forward for withdrawn rows [CD, CC]. |
+| `vllm/vp_drafts.py` | new | | Copy drafts and the confidence cutoff: the match search, the fitted rule, the cut, and the stand-ins for withdrawn rows [CD, CC]. |
+| `vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py` | edit | +5 | Keeps the drafter's whole candidate score table of the last step, which the copy rule reads [CD]. |
 | `vllm/campaign_vp_hot.py` | new | | Builds the 49,152-row NVFP4 draft head. |
 | `vllm/v1/worker/gpu/spec_decode/dflash/utils.py` | edit | +5 | Calls it after their head copy. |
 | `vllm/model_executor/models/qwen3_dflash2.py` | edit | +7 | The drafter's candidate step uses the pruned head and maps ids back. |
@@ -103,7 +108,7 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 | `vllm/v1/worker/gpu/spec_decode/speculator.py` | edit | +4 | Installs it when their draft-length controller is present and `VP_BCFREE` is set [BCF]. |
 
 Plus one data file, `files/data/hot49152_mix.pt`, the draft vocabulary (a list of token ids), mounted read-only at
-`/draftvocab/hot49152_mix.pt`. It is the same file as in the SGLang recipe.
+`/draftvocab/hot49152_mix.pt`.
 
 ### Custom CUDA kernels
 
@@ -159,6 +164,45 @@ changes let the next turn start much later:
 The reused states are the ones the serve computed while it generated those tokens. Computing them again in a
 prefill would round differently, so a follow-up turn can differ from a recomputed one at rounding level; the gates
 checked that this stays at the noise floor (see [Effect on outputs](#effect-on-outputs)).
+
+### Copy drafts and confidence cutoff
+
+The drafter proposes 7 tokens per step and the target verifies them together with the last token, 8 rows in all. Two
+decisions are taken on the GPU between the two (`files/modules/vllm/vp_drafts.py`, about 20 microseconds per step):
+
+**Copy drafts** (`VP_COPY_MIN`). Coding agents repeat text they have already seen: file contents, paths, code they are
+editing. When the last 5 or more tokens of a request occurred earlier in its own prompt or output, the tokens that
+followed them (longest match, then the most recent) are a second proposal. A long match is not enough to prefer it: on
+code written from scratch the drafter often does better than a 7 to 10 token match. So the copy replaces the drafts only
+when it is expected to have at least 0.3 more tokens accepted. The expectation comes from two small logistic models
+fitted on randomised steps of agent sessions and of text written from scratch; they read the match length and the
+drafter's own scores, along the copy's tokens and along the drafter's best path. Nothing is kept across requests.
+
+**Confidence cutoff** (`VP_CUT_TAU`). Every verified row brings its own experts to read from memory, about 0.75 ms per
+row with one request. A third small model predicts from the drafter's probabilities how likely each draft is to be
+reached and accepted, and the drafts from the first one below the threshold are withdrawn: their rows are marked as
+padding, so the expert kernels skip them. Shapes and CUDA graphs stay the same, and every request of a batch gets its
+own cut, copies included.
+
+Measured against the same recipe without them, boots alternated:
+
+| Measure | Off | On (shipped) |
+|---|---|---|
+| Recorded agent turns, one at a time: time per decode step | 26.4 ms | 23.8 ms |
+| The same turns: tokens per decode step | 2.91 | 3.03 |
+| The same turns: time per token | 9.09 ms | 7.84 ms (-13.8 %, 90 % interval -15.9 to -11.7) |
+| Five whole agent sessions: generation speed | 118 tok/s | 128 tok/s |
+| Five whole agent sessions: time the agent waited | 171 s | 154 s |
+| Speed card, code, total at 1, 2, 4, 8, 12 requests | 260, 385, 485, 695, 840 tok/s | 242, 380, 512, 777, 896 tok/s |
+| Speed card, prose, total at 1, 2, 4, 8, 12 requests | 130, 203, 314, 496, 622 tok/s | 143, 216, 325, 495, 629 tok/s |
+
+The agent turns are 222 contexts from sessions that were not used to fit the models, at temperature 1. Each column is
+the mean of two boots. Code with a single request reads 7 % lower on the card's one short prompt, where the same boot
+varies by more than that from run to run; on 70 other prompts that ask for code from scratch, one at a time, there is
+no measurable difference (time per token -0.9 %, 90 % interval -2.5 to +0.6).
+
+Set `VP_COPY_MIN=0` and `VP_CUT_TAU=0` to turn them off (then also restore `MBX_DEPTH_DEMOTE=8,4` and
+`MBX_DEPTH_CEIL=[4 -> 6, 8 -> 5]`).
 
 ## Prefill pacing: layer-sliced prefill (on by default)
 
@@ -229,13 +273,18 @@ agreement 95.2 % (teacher-forced, 10,048 positions).
 reuses states the serve computed itself, so a reused turn differs from a recomputed one only by where the
 computation was split, as with any prefix-cache hit. Measured at the reuse points against a cold recomputation,
 a hit inside the reply is as close to cold as an ordinary 64-token prompt hit at the same point (mean KL over the
-first 50 tokens 0.152 against 0.118, top-1 agreement 83.6 % against 83.0 %), and repeated hits at the same point
+first 50 tokens 0.087 against 0.088, top-1 agreement 82.2 % against 83.1 %), and repeated hits at the same point
 give the same bits. Follow-up forwards shorter than 512 rows are not bit-reproducible run to run on this stack, with
 or without reuse (their sparse-attention sums are not sorted).
 
 **Draft side; the target's distribution stays exact:** the INT8 drafter layers, the drafter's attention on the Triton
-kernel and the pruned draft vocabulary change only what is proposed. Every drafted token is still accepted or rejected
-against the target's own distribution.
+kernel, the pruned draft vocabulary, the copy drafts and the confidence cutoff change only what is proposed. Every
+drafted token is still accepted or rejected against the target's own distribution. A copy is a fixed proposal, and the
+choice between copy and drafts never looks at the drafts that were drawn; a draft is withdrawn on the distributions up
+to its own position and the drafts before it, never on the draft itself, and the engine then draws that position from
+the full target. Checked by sampling, both on against both off in one boot (8 prompts, 600 samples of 8 tokens each): no
+difference at any position, alone or given the tokens before it (smallest corrected p 0.83), while a deliberate change
+of top-p to 0.9 is caught.
 
 **Changes the target's numerics:** the INT8 weights (`VP_W8_DENSE`, `VP_W8_LMHEAD`, `VP_W8_HC`). The whole stack's
 next-token drift is in the README, [Quality](README.md#quality).

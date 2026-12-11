@@ -3,14 +3,14 @@
 Campaign patch (vp-w8dense-v4: v3 + the drafter's in-boot INT8 / BF16 A/B switch, VP_W8_DRAFT_LIVE; without that
  env the files behave exactly as vp-w8dense-v3).
  vp-w8dense-v3: v2 + the KT2 mid-row launch table in campaign_w8_gemv; log line names it.
- vp-w8dense-v2 (= v1 + small-M mode for hc / drafter; qwen4-35b-spark, DECISIONS VP2, VP3b): c5r's INT8 W8A16 dense layers and LM head on the
+ vp-w8dense-v2 (= v1 + small-M mode for hc / drafter; qwen4-35b-spark, DECISIONS VP2, VP3b): INT8 W8A16 dense layers and LM head on the
 myllmbox vLLM one-box (vLLM f247de72b + their patches).
 
-Same INT8 values as the SGLang line's w8dense-v5 (SGLANG_CAMPAIGN_W8_PLAIN=1) and campaign_w8_gemv.quantize: per output
+Same INT8 values as campaign_w8_gemv.quantize: per output
 row s = absmax / 127 in fp32, q = clamp(round(w / s), -128, 127) as int8, the scale kept BF16-rounded (fp32 tensor).
-Served by campaign_w8_gemv.w8_linear (Triton GEMV up to 16 rows, Triton GEMM above), as on c5r. Per-row quantization
+Served by campaign_w8_gemv.w8_linear (Triton GEMV up to 16 rows, Triton GEMM above). Per-row quantization
 does not depend on how rows are grouped, so vLLM's merged projections (in_proj_qkvz, qkv_proj, ple.kv_proj) carry the
-same codes as SGLang's split ones.
+same codes as split ones.
 
 Called once from model_runner.load_model after the target AND the drafter are loaded (the drafter's NVFP4 head copy,
 MBX_DFLASH_DRAFT_HEAD, is made from the BF16 head before this). Only the target model's modules are visited.
@@ -18,13 +18,12 @@ Switches: VP_W8_DENSE=<regex, re.search on vLLM module names> (unset: no dense l
 VP_W8_HC=1 the hyper-connection projections (input_mix_weight_down_block_inject / input_mix_weight_down /
 input_mix_weight_up) with hcmix-v1's formula (same codes, scale kept fp32, not BF16-rounded); their fused CuTeDSL
 down+SiLU kernel reads the BF16 weight, so it is switched off for converted modules and the module call (w8_linear)
-serves them. vLLM merges the 4 injection rows into the down matrix: those rows are INT8 here (BF16 on c5r).
+serves them. vLLM merges the 4 injection rows into the down matrix: those rows are INT8 here.
 VP_W8_DRAFT=<regex on the drafter's module names> the drafter's BF16 linears (class D: only acceptance can move),
 same formula as the dense layers; emptied (context-KV-only) and non-BF16 weights are skipped.
 v2: VP_W8_HC_MAXM=m / VP_W8_DRAFT_MAXM=m (default 0 = every row count, as v1) keep the BF16 weight and add the INT8
 copy beside it; the INT8 path serves calls of <= m rows, the module's own BF16 method serves larger ones. For hc the
-fused CuTeDSL down+SiLU kernel stays on and only calls of <= m rows are sent through the module (INT8), as c5r's
-hcmix-v1 does (INT8 copy for <= 16 rows, BF16 above). Memory grows by the INT8 copies instead of shrinking.
+fused CuTeDSL down+SiLU kernel stays on and only calls of <= m rows are sent through the module (INT8). Memory grows by the INT8 copies instead of shrinking.
 Logs the count, bytes and a per-run checksum (sum of codes, sum of scales x 1e6) so two boots can be compared.
 """
 import json

@@ -1,6 +1,6 @@
 # New file in github.com/Alssndr0/qwen4-35b-a3b-spark-vllm (Apache-2.0), loaded by vLLM as vllm/campaign_vp_hot.py; see PATCHES.md.
 """Campaign patch vp-drafthot-v1 (qwen4-35b-spark, DECISIONS VP5h): the DFlash2 drafter scores its candidates on a
-hot-vocabulary copy of the head, as c5r does on SGLang (SGLANG_DFLASH_HOT_TOKENS=hot49152_mix.pt).
+hot-vocabulary copy of the head.
 
 VP_DRAFT_HOT=<path to a sorted int64 tensor of target token ids> (torch.save). At drafter load (dflash/utils.py, right
 after their MBX 63 NVFP4 head copy) the target head's BF16 rows at those ids are copied into a ParallelLMHead of that

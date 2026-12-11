@@ -6,19 +6,42 @@
 +# Modified by the qwen4-35b-spark campaign (VP2): hook for campaign_vp_w8.convert_target after the drafter loads.
 @@ -19,0 +22 @@
 +import os
-@@ -32,0 +36,4 @@
+@@ -32,0 +36,5 @@
 +
 +_PF = None  # pf-v1 (campaign 2): exact prefill items
 +if os.environ.get("VP_PF"):
 +    import vllm.campaign_pf as _PF
-@@ -471,0 +479,4 @@
++from vllm.vp_drafts import DraftPolicy as _DraftPolicy  # copy drafts, confidence cutoff
+@@ -317 +325 @@
+-        )
++        ) or _DraftPolicy.wanted()  # copy drafts scan the token history every step
+@@ -341,0 +350,6 @@
++            )
++
++        self.draft_policy: _DraftPolicy | None = None
++        if self.speculator is not None and _DraftPolicy.wanted():
++            self.draft_policy = _DraftPolicy(
++                self.max_num_reqs, self.max_model_len, self.num_speculative_steps, self.max_num_tokens, self.device
+@@ -471,0 +486,4 @@
 +            # campaign VP2 (qwen4-35b-spark): INT8 W8A16 target dense layers / LM head, after the drafter's head copy
 +            if any(__import__("os").environ.get(k, "0") not in ("", "0") for k in ("VP_W8_DENSE", "VP_W8_LMHEAD", "VP_W8_HC", "VP_W8_DRAFT")):
 +                from vllm.campaign_vp_w8 import convert_target
 +                convert_target(self.model, drafter=getattr(self.speculator, "model", None))
-@@ -2239,0 +2251,5 @@
+@@ -1641,0 +1660,5 @@
++        if self.draft_policy is not None and draft_tokens:
++            self.draft_policy.mask_rows(
++                self.input_buffers.input_ids[:num_tokens],
++                None if batch_req_state.has_prefill else is_padding[:num_tokens],
++            )
+@@ -2239,0 +2263,5 @@
 +                    if _PF is not None:  # pf-v1 PF1: the logits rows, unless a request scores its prompt
 +                        plw = self.prompt_logprobs_worker
 +                        if plw is None or (not plw.token_id_scores and not np.any(
 +                                plw.uses_prompt_logprobs[input_batch.idx_mapping_np])):
 +                            _PF.set_crop_rows(input_batch.logits_indices)
+@@ -2242,0 +2271,2 @@
++        if self.draft_policy is not None:
++            self.draft_policy.restore_rows(self.input_buffers.input_ids)  # the sampler reads the drafts from here
+@@ -2478,0 +2509,2 @@
++            if self.draft_policy is not None and num_spec_tokens > 0:
++                self.draft_policy.apply(input_batch, num_sampled, self.req_states, draft_tokens, self.speculator)

@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on one DGX Spark, on vLLM
 
-Serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) as [RadixArk's NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), with [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) for speculative decoding, on a single DGX Spark through an OpenAI-compatible API. It runs the public [myllmbox vLLM image](https://github.com/myllmbox/qwen4-35B-A3B-recipe) (pinned by digest), changes 26 engine files when the container starts, and builds three CUDA kernels from source on the first run. [PATCHES.md](PATCHES.md) lists every change.
+Serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) as [RadixArk's NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), with [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) for speculative decoding, on a single DGX Spark through an OpenAI-compatible API. It runs the public [myllmbox vLLM image](https://github.com/myllmbox/qwen4-35B-A3B-recipe) (pinned by digest), changes 28 engine files when the container starts, and builds three CUDA kernels from source on the first run. [PATCHES.md](PATCHES.md) lists every change.
 
 ## Run it
 
@@ -34,13 +34,13 @@ Measured in December 2026 on one DGX Spark, from a clean clone of this repositor
 
 | Parallel requests | Code, per stream | Code, total | Prose, per stream | Prose, total |
 |---|---|---|---|---|
-| 1 | 245 tok/s | 245 tok/s | 135 tok/s | 135 tok/s |
-| 2 | 199 | 395 | 99 | 188 |
-| 4 | 125 | 471 | 80 | 305 |
-| 8 | 94 | 705 | 63 | 484 |
-| 12 | 76 | 844 | 54 | 625 |
+| 1 | 245 tok/s | 245 tok/s | 139 tok/s | 139 tok/s |
+| 2 | 191 | 357 | 113 | 212 |
+| 4 | 141 | 507 | 86 | 333 |
+| 8 | 104 | 787 | 67 | 505 |
+| 12 | 87 | 878 | 55 | 630 |
 
-Structured output (counting to 200), total: 320, 568, 862, 1,343 and 1,721 tok/s at 1, 2, 4, 8 and 12 requests; JSON: 184, 345, 490, 687 and 900. These short prompts at temperature 0 are a best case for speculative decoding; code decodes faster than prose because more drafted tokens are accepted.
+Structured output (counting to 200), total: 320, 567, 936, 1,489 and 1,911 tok/s at 1, 2, 4, 8 and 12 requests; JSON: 186, 332, 468, 758 and 946. These short prompts at temperature 0 are a best case for speculative decoding; code decodes faster than prose because more drafted tokens are accepted.
 
 ### Prompt reading
 
@@ -48,14 +48,14 @@ New prompts with no cache hit, one at a time:
 
 | Prompt | New tokens | Speed |
 |---|---|---|
-| New text | 1,037 | 5,045 tok/s |
-| Recorded agent prompt | 1,768 | 6,100 tok/s |
-| Recorded agent prompt | 4,400 | 7,164 tok/s |
-| Recorded agent prompt | 17,433 | 7,608 tok/s |
-| Recorded agent prompt | 35,506 | 7,677 tok/s |
-| New text | 98,433 | 7,400 tok/s |
+| New text | 1,037 | 5,081 tok/s |
+| Recorded agent prompt | 1,768 | 6,093 tok/s |
+| Recorded agent prompt | 4,400 | 7,342 tok/s |
+| Recorded agent prompt | 17,433 | 7,627 tok/s |
+| Recorded agent prompt | 35,506 | 7,696 tok/s |
+| New text | 98,433 | 7,408 tok/s |
 
-A short prompt's first token arrives in 70 ms. The first prompt of each new size after installing takes about a second more while its kernels compile (once; they stay in `cache/`).
+A short prompt's first token arrives in 65 ms. The first prompt of each new size after installing takes about a second more while its kernels compile (once; they stay in `cache/`).
 
 ### Coding agents
 
@@ -63,24 +63,26 @@ Five recorded coding-agent sessions (OpenCode and Pi), 38 requests and about 650
 
 | Measure | Value |
 |---|---|
-| Total time the agent waited | 166 s |
-| Of which, waiting for first tokens | 17.1 s |
-| Generation speed | 115 tok/s |
-| Prompt tokens served from the cache | 87 % |
-| Time per decode step (18 of these requests, temperature 0) | 25.3 ms |
+| Total time the agent waited | 153 s |
+| Of which, waiting for first tokens | 16.9 s |
+| Generation speed | 126 tok/s |
+| Prompt tokens served from the cache | 86 % |
+| Time per decode step (18 of these requests, temperature 0) | 23.7 ms |
 
-An agent sends its whole conversation again on every turn. The cache keeps the model's own last reply, so the next turn computes only what is new. Measured in a closed loop on the same sessions (turns of about 17,000 to 20,000 prompt tokens): first token in 178 ms, 482 tokens computed per turn. If a client rewrites the reply before sending it back, the turn falls back to an earlier cache entry.
+An agent sends its whole conversation again on every turn. The cache keeps the model's own last reply, so the next turn computes only what is new. Measured in a closed loop on the same sessions (turns of about 22,000 prompt tokens on average): first token in 151 ms, 471 tokens computed per turn. If a client rewrites the reply before sending it back, the turn falls back to an earlier cache entry.
+
+Agents also repeat text they have already seen, such as file contents and paths. When the last tokens match an earlier place in the conversation, the serve can propose the text that followed there instead of the drafter's tokens, and it leaves out drafted tokens that are unlikely to be accepted. Both are explained in [PATCHES.md](PATCHES.md#copy-drafts-and-confidence-cutoff).
 
 ### Several requests at once
 
-A long new prompt is read a slice of layers at a time between the other streams' decode steps (prefill pacing, on by default), so running streams keep going with pauses of about 0.2 to 0.3 s instead of stopping. With four streams decoding, a newcomer's prompt of 10,000 to 40,000 tokens gets its first token in 1.7 to 7.0 s. With one request at a time pacing never triggers. [PATCHES.md](PATCHES.md#prefill-pacing-layer-sliced-prefill-on-by-default) shows how to turn it off.
+A long new prompt is read a slice of layers at a time between the other streams' decode steps (prefill pacing, on by default), so running streams keep going with pauses of about 0.2 to 0.3 s instead of stopping. With four streams decoding, a newcomer's prompt of 10,000 to 40,000 tokens gets its first token in 1.6 to 7.1 s. With one request at a time pacing never triggers. [PATCHES.md](PATCHES.md#prefill-pacing-layer-sliced-prefill-on-by-default) shows how to turn it off.
 
 ## Quality
 
 - **Speculative decoding is exact:** every drafted token is accepted or rejected against the target's own distribution (checked by sampling; see [PATCHES.md](PATCHES.md#effect-on-outputs)).
-- **Next-token drift** against the model card's SGLang settings, teacher-forced on 10,048 positions: KL 0.0253 per token, top-1 agreement 93.8 % (a second boot of the model card's settings: 0.0220, 94.2 %). Most of it comes from the INT8 copies of the dense layers.
-- **Long context:** three needles in a 55,213-token prompt, all found.
-- **Agent replays:** all 136 tool calls valid, no empty replies, no Chinese text.
+- **Next-token drift** against the model card's reference settings, teacher-forced on 10,048 positions: KL 0.0253 per token, top-1 agreement 93.8 % (a second boot of those same settings: 0.0220, 94.2 %). Most of it comes from the INT8 copies of the dense layers.
+- **Long context:** three needles in a 46,830-token prompt, all found.
+- **Agent replays:** all 119 tool calls valid, no empty replies, no Chinese text.
 
 ## Pinned versions
 

@@ -1,0 +1,9 @@
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -206,0 +207,4 @@
++        # The whole candidate table of the last step, [reqs, steps, K, K]: the draft policy reads it (vllm/vp_drafts.py).
++        self.candidate_edges = torch.zeros(
++            self.max_num_reqs, self.num_speculative_steps, self.top_k, self.top_k, dtype=torch.float32, device=device
++        )
+@@ -230,0 +235 @@
++        self.candidate_edges[:num_reqs].copy_(scores)

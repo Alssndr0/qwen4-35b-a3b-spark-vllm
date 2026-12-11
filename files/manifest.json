@@ -6,13 +6,13 @@
    "path": "vllm/v1/worker/gpu/model_runner.py",
    "kind": "edit",
    "in": "cd497b5435cd4ef5641783b0df4d59911523cc6defa81d1d970ca5566db0e1d8",
-   "out": "20ef0033e2a012c5562e937b791c89551b6a81185f565f1c90d1dbefd9a9b5b5",
+   "out": "96f12a084624b1268d32a6d540b5214f1f782c12f1130440d6bde001ddc3583e",
    "diff": "files/edits/vllm/v1/worker/gpu/model_runner.py.diff"
   },
   {
    "path": "vllm/campaign_vp_w8.py",
    "kind": "new",
-   "out": "ce69af7ab9c75be56c5a8cde70e1b84dc07295c501240cd4b431c869c8280453",
+   "out": "baa74b84f5db6c57cbe02f2e7e8c7fb573758aad7a3c183bcbb4bc5aa4731b8b",
    "file": "files/modules/vllm/campaign_vp_w8.py"
   },
   {
@@ -38,7 +38,7 @@
   {
    "path": "vllm/campaign_vp_hot.py",
    "kind": "new",
-   "out": "22939eb6b57d2f80d6cd4915948d2464e0f52e6229e586e0daa9d7827934309a",
+   "out": "5c107d3af4dcc6378c37eaabce0de86a83ae63f05058bc561bb61fef989f2b16",
    "file": "files/modules/vllm/campaign_vp_hot.py"
   },
   {
@@ -172,6 +172,19 @@
    "kind": "new",
    "out": "87df93c76f3ad929660eb57915a3bd513ac290372c7ef83cc64a0d08839cc6fc",
    "file": "files/modules/vllm/vp_rr.py"
+  },
+  {
+   "path": "vllm/vp_drafts.py",
+   "kind": "new",
+   "out": "fa9f64da77c399ec0f574d2052d5040ebf03ce141b19d200189fc83b3fdc76fd",
+   "file": "files/modules/vllm/vp_drafts.py"
+  },
+  {
+   "path": "vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py",
+   "kind": "edit",
+   "in": "4da44961cbf751814360b36137a94366647aa3e0d4106d56f53407b3ab116f80",
+   "out": "a32ac57449f1959a6da1049ee2a29f3ceed884eb444c38cc88fc86201086c084",
+   "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py.diff"
   }
  ]
 }
