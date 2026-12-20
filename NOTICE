@@ -28,6 +28,10 @@ files/kernels/ holds CUDA sources that run.sh builds inside the image:
 The HUMD prefill item calls the humming library that ships in the image (humming-kernels 0.1.20,
 https://github.com/vllm-project/humming, Apache 2.0); none of its files is copied here.
 
+files/modules/vllm/vp_cutedsl_cache.py is a port of kernels/cutedsl_disk_cache.py from
+https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark, Copyright (c) 2026 sfxnz, MIT License; the MIT notice is
+kept in the file.
+
 bench/speedcard.py is a Python port of the Decode bench of sparkDash (https://github.com/MiaAI-Lab/sparkDash),
 Copyright 2026 Mia's AI Lab, licensed under Apache 2.0. bench/sparkdash_prompts.json holds prompts copied from
 sparkDash's src/shared/llmPrompts.js at commit e6bf136.
@@ -35,4 +39,4 @@ sparkDash's src/shared/llmPrompts.js at commit e6bf136.
 files/data/hot49152_mix.pt (a list of token ids) was built from token frequencies of model replies in coding-agent
 traces, open-source Python libraries and Rust sources. It contains no text.
 
-This project is not affiliated with Qwen, RadixArk, myllmbox, the vLLM project or sparkDash.
+This project is not affiliated with Qwen, RadixArk, myllmbox, the vLLM project, sparkDash or sfxnz.

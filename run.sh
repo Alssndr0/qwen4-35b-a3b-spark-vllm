@@ -7,6 +7,8 @@
 #   PORT=8000 HOST=127.0.0.1     where the API listens (HOST=0.0.0.0 exposes it on your network)
 #   GPU_UTIL=0.80                share of memory the serve takes (lower leaves room for other apps; smaller KV pool)
 #   TARGET_DIR=/path DRAFT_DIR=/path   use model copies you already have (same revisions; checked by sha256)
+#   DRAFT_VOCAB=/path/list.pt   the tokens the drafter may propose (default files/data/hot49152_mix.pt, picked for code;
+#                               ./draft-vocab.sh builds one from your own text; off = the full vocabulary, slower drafts)
 # Needs: docker with the NVIDIA runtime, about 75 GB of disk (45 GB models, a 27 GB image), and no other GPU job.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -24,6 +26,7 @@ TARGET_DIR="${TARGET_DIR:-$K/models/Qwen4-35B-A3B-NVFP4}"
 DRAFT_DIR="${DRAFT_DIR:-$K/models/Qwen4-35B-A3B-Dflash2}"
 GPU_UTIL="${GPU_UTIL:-0.80}"
 CPUSET="${CPUSET:-5-9,15-19}"      # the GB10's ten Cortex-X925 cores; the other ten are slower A725 cores
+DRAFT_VOCAB="${DRAFT_VOCAB:-$K/files/data/hot49152_mix.pt}"
 
 # The environment and server flags, exactly as benchmarked (PATCHES.md says what each one does).
 ENVS=(
@@ -36,12 +39,14 @@ ENVS=(
   -e 'MBX_DEPTH_CEIL=[4 -> 7, 8 -> 7]'
   -e VP_COPY_MIN=5
   -e VP_CUT_TAU=0.09,4:0.15
+  -e MBX_DFLASH_DRAFT_SCALE=1.15
   -e MBX_DEPTH_SYNCFREE=1
   -e MBX_DFLASH_DRAFT_HEAD=nvfp4
   -e VLLM_USE_RUST_FRONTEND=1
   -e TORCH_CUDA_ARCH_LIST=12.1a
   -e FLASHINFER_CUDA_ARCH_LIST=12.1a
   -e TRITON_CACHE_DIR=/cache/triton
+  -e VP_CUTE_CACHE=/cache/cutedsl
   -e PYTHONUNBUFFERED=1
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   -e MALLOC_MMAP_THRESHOLD_=65536
@@ -50,7 +55,6 @@ ENVS=(
   -e VP_W8_LMHEAD=1
   -e VP_W8_HC=1
   -e VP_W8_HC_MAXM=128
-  -e VP_DRAFT_HOT=/draftvocab/hot49152_mix.pt
   -e VP_PFC=1
   -e MBX_SIDECAR=1
   -e MBX_SMOOTH_FILE=/cache/mbx-smooth.json
@@ -96,6 +100,7 @@ ENVS=(
 ARGS=(
   --served-model-name qwen4-35b-a3b
   --trust-remote-code
+  --load-format instanttensor
   --max-model-len 300000
   --gpu-memory-utilization "$GPU_UTIL"
   --engram-config '{"cpu_offload": false}'
@@ -119,10 +124,14 @@ ARGS=(
   --prefix-match-unit 64
   --enable-scale-out
 )
-# Data files this recipe adds, mounted read-only where the measured serve had them.
-DATA=(
-  -v "$K/files/data/hot49152_mix.pt:/draftvocab/hot49152_mix.pt:ro"
-)
+# The draft vocabulary (VP_DRAFT_HOT), mounted read-only. DRAFT_VOCAB=off leaves it out: the drafter then scores its
+# full vocabulary (slower draft head; on code the shipped list is faster).
+DATA=()
+if [ "$DRAFT_VOCAB" != off ]; then
+  [ -f "$DRAFT_VOCAB" ] || { echo "✗ DRAFT_VOCAB: $DRAFT_VOCAB not found"; exit 1; }
+  ENVS+=(-e VP_DRAFT_HOT=/draftvocab/hot.pt)
+  DATA=(-v "$(realpath "$DRAFT_VOCAB"):/draftvocab/hot.pt:ro")
+fi
 
 # This recipe's own CUDA kernels (files/kernels, see PATCHES.md) are built from source once, inside the image (its nvcc;
 # no GPU needed), into cache/kernels/<hash of their sources>, which the serve mounts read-only at /pfk.
@@ -207,7 +216,7 @@ done
 evict() { find "$(readlink -f "$TARGET_DIR")" "$(readlink -f "$DRAFT_DIR")" -name '*.safetensors' -exec dd if={} iflag=nocache count=0 status=none \; 2>/dev/null || true; }
 evict
 "${CMD[@]}" >/dev/null
-echo "· booting, about 3 minutes on a warm cache (the first boot compiles kernels for longer); ./view.sh follows the log"
+echo "· booting, about 1.5 minutes on a warm cache (the first boot compiles kernels, about 4 minutes); ./view.sh follows the log"
 for _ in $(seq 1 480); do
   evict
   if ! docker ps -q --filter "name=^$NAME\$" | grep -q .; then

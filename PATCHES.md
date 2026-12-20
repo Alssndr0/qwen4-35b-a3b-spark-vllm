@@ -51,7 +51,9 @@ Everything in their `recipe.yaml` (commit `a04ddda`) is kept: the same image, fl
 | `VP_CV1` | 1 | Commit in verify: after a verify step, a linear-attention state whose accepted tokens stay inside their KV block is no longer updated and written back at once. The next verify step folds those tokens in first, with the same arithmetic in the same order, so each such state is read and written once per step instead of twice. A request that skips a step, finishes or is preempted gets its pending tokens folded in right away [CV1]. |
 | `VP_GV3` | 4 | The linear-attention verify kernel loads the next token's inputs before it computes the current token, and skips the positions past each request's draft window [GV4]. |
 | `VP_BCFREE` | `verify` | A sync-free count for their draft-length controller. The controller (closed source, in their image) calls `torch.bincount` every decode step, and on CUDA that call reads a value back to the CPU, so the CPU waits for the GPU to finish before it can launch the next step. When the caller gives the number of bins, the same counts come from a fixed-size `scatter_add_` with no read-back. `verify` also runs `torch.bincount` on the first 64 calls after each start and checks that the counts are identical. On steps that carry a slice of layer-sliced prefill the count keeps the read-back, so the pacing keeps its timing [BCF]. |
-| `VP_DRAFT_HOT` | `/draftvocab/hot49152_mix.pt` | The drafter scores only these 49,152 of the 248,320 tokens, with an NVFP4 copy of those rows of the head, and maps its candidates back to target ids [VP5h]. |
+| `VP_DRAFT_HOT` | `/draftvocab/hot.pt` | The drafter scores only these 49,152 of the 248,320 tokens, with an NVFP4 copy of those rows of the head, and maps its candidates back to target ids [VP5h]. `run.sh` mounts the file `DRAFT_VOCAB` names there (default `files/data/hot49152_mix.pt`); `DRAFT_VOCAB=off` leaves the variable unset and the drafter scores its full head. `./draft-vocab.sh` (`tools/draft_vocab.py`) builds a list from your own text. |
+| `VP_CUTE_CACHE` | `/cache/cutedsl` | Compiled CuTeDSL kernels (the hyper-connection down projection and the skinny GEMMs, 127 units) are saved as object files in `cache/cutedsl/` and loaded on the next start instead of being compiled again: the start is about 40 s shorter, with the same kernels. Each file's key covers the GPU and CPU architecture, the CuTeDSL and TVM-FFI versions, the sha256 of the kernel sources and the kernel's parameters, so another GPU or image compiles its own; a file that fails to load is compiled again. A port of sfxnz's cache (MIT) [ST1]. |
+| `--load-format` | `instanttensor` | The checkpoint is read with the image's InstantTensor loader instead of vLLM's default safetensors iterator: about 9 s instead of about 29 s for the 44 GiB of weights, the same weights (identical logprobs on our probe) [ST2]. |
 | `VP_PFC` | 1 | Moves RecoverSSM's fp32 replay record off the KV cache page into its own buffer, so the page is back to 1,344 tokens and prefix-cache hits land on a 1,344-token grid instead of 2,688 [VP-PFC]. |
 | `VP_HCMIX` | `512,32,256,32,4,3` | Their fused hyper-connection "up projection + gate mix" Triton kernel, which their image runs only on other GPUs, also runs on the GB10 for batches of 512 tokens or more, with a launch tuned on this GPU [HM1]. |
 | `MBX_SIDECAR` | 1 | The worker side of layer-sliced prefill (below). |
@@ -69,6 +71,7 @@ Everything in their `recipe.yaml` (commit `a04ddda`) is kept: the same image, fl
 | `VP_XB` | 1 | The drafter's blocks of a reply that crossed a page boundary are cached too [XB-g3]. |
 | `VP_COPY_MIN` | 5 | Copy drafts: when at least this many last tokens of a request occurred earlier in its own prompt or output, what followed them may be verified instead of the drafter's drafts ([Copy drafts and confidence cutoff](#copy-drafts-and-confidence-cutoff)) [CD]. |
 | `VP_CUT_TAU` | `0.09,4:0.15` | Confidence cutoff: drafts whose predicted chance of being reached and accepted is below 0.09 (0.15 from 4 running requests) are not verified [CC]. |
+| `MBX_DFLASH_DRAFT_SCALE` | 1.15 | The image's knob (theirs 1.0): the drafter's scores are multiplied by 1.15 before its drafts are drawn. Sharper drafts: more of them are accepted per step on code (+2 to +3 % tokens per second on public code prompts kept out of the tuning). The drafter only proposes; the target verifies every token, so outputs keep the target's distribution [DS]. |
 | `MBX_DEPTH_DEMOTE`, `MBX_DEPTH_CEIL` | `0,0`, `[4 -> 7, 8 -> 7]` | Theirs are `8,4` and `[4 -> 6, 8 -> 5]`. Their draft-length controller no longer shortens the blocks: it would count withdrawn drafts as rejections, and the cutoff decides per request and per step instead [CC]. |
 | `--enable-scale-out` | | Registers vLLM's token-in route `/inference/v1/generate`, which our cache probes used during tuning. Serving through `/v1` is unchanged. |
 
@@ -85,7 +88,8 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 | `vllm/campaign_pf_gdn.py` | new | | The GDN in-projection GEMM with the causal convolution in its epilogue [CV, CV4]. |
 | `vllm/campaign_humd.py` | new | | The routed experts' down projection on the image's humming kernel, with Marlin's epilogue rebuilt around it [HUMD, HG2]. |
 | `vllm/vp_rr.py` | new | | Reply reuse: where a reply's state is written and when it is published [RR]. |
-| `vllm/v1/worker/gpu/model_runner.py` | edit | +32, -1 | Calls the INT8 conversion once the drafter has loaded, installs the prefill items, and calls the draft policy: after the drafter, and around the forward for withdrawn rows [CD, CC]. |
+| `vllm/v1/worker/gpu/model_runner.py` | edit | +36, -1 | Calls the INT8 conversion once the drafter has loaded, installs the prefill items and the CuTeDSL disk cache [ST1], and calls the draft policy: after the drafter, and around the forward for withdrawn rows [CD, CC]. |
+| `vllm/vp_cutedsl_cache.py` | new | | The CuTeDSL disk cache [ST1]: a port of `kernels/cutedsl_disk_cache.py` from [sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark](https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark) (MIT, notice kept in the file), switched on by `VP_CUTE_CACHE`. |
 | `vllm/vp_drafts.py` | new | | Copy drafts and the confidence cutoff: the match search, the fitted rule, the cut, and the stand-ins for withdrawn rows [CD, CC]. |
 | `vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py` | edit | +5 | Keeps the drafter's whole candidate score table of the last step, which the copy rule reads [CD]. |
 | `vllm/campaign_vp_hot.py` | new | | Builds the 49,152-row NVFP4 draft head. |
@@ -108,7 +112,7 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 | `vllm/v1/worker/gpu/spec_decode/speculator.py` | edit | +4 | Installs it when their draft-length controller is present and `VP_BCFREE` is set [BCF]. |
 
 Plus one data file, `files/data/hot49152_mix.pt`, the draft vocabulary (a list of token ids), mounted read-only at
-`/draftvocab/hot49152_mix.pt`.
+`/draftvocab/hot.pt` (`DRAFT_VOCAB` picks another list or none).
 
 ### Custom CUDA kernels
 

@@ -6,7 +6,7 @@
    "path": "vllm/v1/worker/gpu/model_runner.py",
    "kind": "edit",
    "in": "cd497b5435cd4ef5641783b0df4d59911523cc6defa81d1d970ca5566db0e1d8",
-   "out": "96f12a084624b1268d32a6d540b5214f1f782c12f1130440d6bde001ddc3583e",
+   "out": "d5fe427b69a9df25d6922fcf5352f0b11a7185b12b32612338c611cd1d695605",
    "diff": "files/edits/vllm/v1/worker/gpu/model_runner.py.diff"
   },
   {
@@ -185,6 +185,12 @@
    "in": "4da44961cbf751814360b36137a94366647aa3e0d4106d56f53407b3ab116f80",
    "out": "a32ac57449f1959a6da1049ee2a29f3ceed884eb444c38cc88fc86201086c084",
    "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py.diff"
+  },
+  {
+   "path": "vllm/vp_cutedsl_cache.py",
+   "kind": "new",
+   "out": "608b60562392cdef417e8a22c3a071d661f6fde9e25411f315e852deeb70fc5f",
+   "file": "files/modules/vllm/vp_cutedsl_cache.py"
   }
  ]
 }
