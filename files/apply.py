@@ -92,6 +92,9 @@ def main():
         with open(tmp, "wb") as fh:
             fh.write(new)
         shutil.copymode(path, tmp) if os.path.exists(path) else None
+        if path.endswith(".cuh"):  # Humming's kernel cache keys on its headers' times: a time from the content keeps the cache valid
+            t = int(sha(new)[:7], 16)
+            os.utime(tmp, (t, t))
         os.replace(tmp, path)
     print(f"apply: {len(todo)} engine files written, {len(m['files']) - len(todo)} already in place", flush=True)
     if args:

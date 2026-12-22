@@ -248,6 +248,14 @@ def convert_target(model: nn.Module, drafter: nn.Module | None = None) -> int:
         draft_maxm = min(draft_maxm or 16, 16)
     n_live = 0
     extra = 0
+    own = None
+    if os.environ.get("VP_WEIGHTS"):  # this recipe's own weight files: experts, dense layers, head (vp_weights.py)
+        from vllm import vp_weights
+        vp_weights.install_experts(model)
+        own = vp_weights.Dense()
+        if vp_weights.DRAFT_BITS and drafter is not None:
+            vp_weights.convert_drafter(drafter)
+            drx = None
     items = [(name, mod, False) for name, mod in model.named_modules()]
     if drx is not None and drafter is not None:
         items += [("drafter." + name, mod, True) for name, mod in drafter.named_modules()]
@@ -274,6 +282,11 @@ def convert_target(model: nn.Module, drafter: nn.Module | None = None) -> int:
             continue
         w = w.data
         n, k = int(w.shape[0]), int(w.shape[1])
+        if own is not None and not is_hc and not is_draft and own.convert(mod, name):
+            if is_head:
+                mod._campaign_w8_head = True
+            del w
+            continue
         s = w.float().abs().amax(dim=1).clamp_min(1e-12) / 127.0
         q8 = torch.clamp(torch.round(w.float() / s[:, None]), -128, 127).to(torch.int8).contiguous()
         s8 = s.contiguous() if is_hc else s.to(torch.bfloat16).float().contiguous()   # hcmix-v1 keeps the fp32 scale
@@ -323,6 +336,8 @@ def convert_target(model: nn.Module, drafter: nn.Module | None = None) -> int:
         done += 1
         log.debug("campaign_vp_w8: %s %s rel.err %.5f", name, (n, k), err)
         del w
+    if own is not None:
+        own.report(model)
     torch.cuda.empty_cache()
     if skipped:
         log.warning("campaign_vp_w8: %d matched modules not converted: %s", len(skipped), skipped[:12])

@@ -1,0 +1,53 @@
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/worker/gpu/spec_decode/rejection_sampler.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -25,0 +27 @@
++from vllm.vp_compact import COMPACT
+@@ -274,0 +277 @@
++        logits_free: bool = False,
+@@ -275,0 +279 @@
++        self.sampler.vp_logits_free = logits_free
+@@ -285,0 +290 @@
++        self.sampler.vp_logits_free = False
+@@ -374,0 +380 @@
++                logits_free=logprobs_dims is None,
+@@ -451,16 +457,22 @@
+-        logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+-        chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
+-        (
+-            sampled,
+-            num_sampled,
+-            logprobs_tensors,
+-            sampling_mask_tensors,
+-        ) = self._verify_in_chunks(
+-            logits,
+-            input_batch,
+-            draft_logits,
+-            draft_sampled,
+-            pos,
+-            chunk_logit_limit,
+-            logprobs_dims,
+-        )
++        if COMPACT.ids is not None:  # the head kept only its best tokens: no request of this batch can sample another one
++            sampled, num_sampled = COMPACT.verify(
++                self, input_batch, draft_logits, draft_sampled, pos
++            )
++            logprobs_tensors = sampling_mask_tensors = None
++        else:
++            logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
++            chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
++            (
++                sampled,
++                num_sampled,
++                logprobs_tensors,
++                sampling_mask_tensors,
++            ) = self._verify_in_chunks(
++                logits,
++                input_batch,
++                draft_logits,
++                draft_sampled,
++                pos,
++                chunk_logit_limit,
++                logprobs_dims,
++            )

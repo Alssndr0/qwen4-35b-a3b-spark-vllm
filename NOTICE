@@ -1,9 +1,15 @@
 qwen4-35b-a3b-spark-vllm
-Serving scripts and engine changes for Qwen4-35B-A3B on one DGX Spark, on vLLM. This repository does not contain model
-weights, and it does not contain the vLLM image or copies of its files.
+Serving scripts and engine changes for Qwen4-35B-A3B on one DGX Spark, on vLLM. The repository does not contain the vLLM
+image or copies of its files. Its release weights-1 on GitHub holds weight files of ours, described below.
+
+Weight files (release weights-1, downloaded by run.sh into models/spark-weights): modified versions of the weights of
+Qwen4-35B-A3B, Copyright the Qwen team, licensed under Apache 2.0, as are these files. dense.safetensors holds the dense layers and
+the LM head, quantized to 3, 5 and 6 bits from the BF16 weights in RadixArk/Qwen4-35B-A3B-NVFP4 (revision 7d83fac);
+experts-00 to experts-09.safetensors hold the routed experts, quantized to 4 bits from Qwen/Qwen4-35B-A3B-FP8 (revision
+4d35041). PATCHES.md, section Weights, says how. They contain nothing of the drafter.
 
 Models (downloaded by run.sh from Hugging Face at pinned revisions, not redistributed here):
-- Qwen4-35B-A3B by the Qwen team.
+- Qwen4-35B-A3B by the Qwen team, licensed under Apache 2.0.
 - RadixArk/Qwen4-35B-A3B-NVFP4 by RadixArk, licensed under Apache 2.0 according to its model card.
 - RadixArk/Qwen4-35B-A3B-Dflash2 by RadixArk. Its model card states no license at the pinned revision; check the
   repository's terms before use.
@@ -18,15 +24,12 @@ every file before and after. Each changed or new file starts with a one-line not
 mbx_sched.py, mbx_sidecar.py (files/modules/) and the matching hooks are a port of the layer-sliced prefill in
 https://github.com/Alssndr0/qwen38-flash-coder (Apache 2.0), by the same author as this repository.
 
-files/kernels/ holds CUDA sources that run.sh builds inside the image:
-- pf-silu/ and pf-silu2/: modified copies of vLLM's Marlin MoE kernel (csrc/moe/marlin_moe_wna16 at commit a24668bd,
-  Apache 2.0; Marlin by Elias Frantar, modified by Neural Magic, as the file headers state). The changed files say
-  what was changed. csrc/core/ and csrc/quantization/marlin/ are vLLM headers copied unchanged from the same commit.
+files/kernels/ holds the CUDA sources of one kernel that run.sh builds inside the image:
 - pf-qsa/: src/cake_ecb46_kernel.orig.cu is FlashInfer's generated cake QSA NVFP4 kernel (Copyright FlashInfer team,
   Apache 2.0), unchanged. src/pfqsa_g2_kernel.cu and src/pfqsa_g4_kernel.cu are modified copies of it, marked as such
   at the top; the other files there are ours.
-The HUMD prefill item calls the humming library that ships in the image (humming-kernels 0.1.20,
-https://github.com/vllm-project/humming, Apache 2.0); none of its files is copied here.
+The products with this recipe's weights call the humming library that ships in the image (humming-kernels 0.1.20,
+https://github.com/vllm-project/humming, Apache 2.0). files/edits/humming/ adds to two of its files; none is copied here.
 
 files/modules/vllm/vp_cutedsl_cache.py is a port of kernels/cutedsl_disk_cache.py from
 https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark, Copyright (c) 2026 sfxnz, MIT License; the MIT notice is

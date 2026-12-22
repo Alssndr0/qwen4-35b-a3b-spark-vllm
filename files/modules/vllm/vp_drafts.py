@@ -304,7 +304,7 @@ def choose_drafts(idx_mapping, num_sampled, total_len, history, max_len, drafts,
         )
     _policy_kernel[(num_reqs,)](
         idx_mapping, total_len, history, history.stride(0), scores, scores.stride(0), num_chunks, drafts,
-        drafts.stride(0), values, values.stride(0), values.stride(1), sampler.cached_candidate_ids, edges, sampler.scores,
+        drafts.stride(0), values, values.stride(0), values.stride(1), sampler.cached_candidate_ids, edges, sampler.policy_scores,
         temperature, vocab_size, tau, COPY=copy_fit, PATH=path_fit, CUT=cut_fit, DRAWN=drawn_fit, MARGIN=margin,
         K=steps, TOP_K=top_k, BLOCK_K=triton.next_power_of_2(top_k), SHIFT=_SHIFT, BLOCK=64, num_warps=1,
     )

@@ -1,9 +1,61 @@
 --- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
-@@ -206,0 +207,4 @@
+@@ -3,0 +4 @@
++import os
+@@ -17,0 +19,6 @@
++# The distribution drafts are drawn from, at temperature > 0 and 0 alike (see PATCHES.md, Draft distribution). The candidate selector's score
++# of a pair of consecutive tokens counts VP_DRAFT_PAIR times, and drafts come from the VP_DRAFT_TOP_P nucleus of the result, as the target's
++# own tokens do. Verification reads the scores stored here, so it always checks the distribution that was sampled. 1 and 1: as upstream.
++_DRAFT_PAIR = float(os.environ.get("VP_DRAFT_PAIR", "1"))
++_DRAFT_TOP_P = float(os.environ.get("VP_DRAFT_TOP_P", "1"))
++
+@@ -21,0 +29 @@
++    unary_ptr,
+@@ -28,0 +37 @@
++    policy_scores_ptr,
+@@ -31,0 +41,2 @@
++    PAIR: tl.constexpr,
++    TOP_P: tl.constexpr,
+@@ -51,0 +63,16 @@
++        # The draft policy was fitted on the scores as they come (vp_drafts.py).
++        tl.store(policy_scores_ptr + candidate_base + offsets, scores.to(tl.float32), mask=mask & valid)
++        if PAIR != 1.0:
++            unary = tl.load(unary_ptr + candidate_base + offsets, mask=mask & valid, other=0.0).to(scores.dtype)
++            scores = tl.where(mask & valid, unary + PAIR * (scores - unary), float("-inf"))
++        if TOP_P < 1.0:
++            p = scores.to(tl.float32) / tl.where(temperature > 0.0, temperature, 1.0)
++            p = tl.exp(p - tl.max(p, axis=0))
++            p = p / tl.sum(p, axis=0)
++            left, kept, total = tl.where(mask, p, -1.0), offsets < 0, 0.0
++            for _ in range(top_k):  # by index, best first: comparing p with itself is not reliable once it is recomputed
++                best = offsets == tl.argmax(left, axis=0)
++                kept = kept | (best & (total < TOP_P))
++                total += tl.sum(tl.where(best, p, 0.0), axis=0)
++                left = tl.where(best, -1.0, left)
++            scores = tl.where(kept, scores, float("-inf"))
+@@ -125,0 +153 @@
++        self.policy_scores = torch.zeros_like(self.scores)  # the same rows before _DRAFT_PAIR and _DRAFT_TOP_P
+@@ -133,0 +162 @@
++        unary: torch.Tensor,
+@@ -148,0 +178 @@
++            unary.contiguous().float(),
+@@ -155,0 +186 @@
++            self.policy_scores,
+@@ -158,0 +190,2 @@
++            PAIR=_DRAFT_PAIR,
++            TOP_P=_DRAFT_TOP_P,
+@@ -206,0 +240,4 @@
 +        # The whole candidate table of the last step, [reqs, steps, K, K]: the draft policy reads it (vllm/vp_drafts.py).
 +        self.candidate_edges = torch.zeros(
 +            self.max_num_reqs, self.num_speculative_steps, self.top_k, self.top_k, dtype=torch.float32, device=device
 +        )
-@@ -230,0 +235 @@
+@@ -230,0 +268 @@
 +        self.candidate_edges[:num_reqs].copy_(scores)
+@@ -233,0 +272 @@
++            self._unary,
+@@ -262,3 +301,2 @@
+-        scores = self._score_candidates(
+-            candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
+-        )
++        self._unary = unary_logits.view_as(candidate_ids)
++        scores = self._score_candidates(candidate_ids, self._unary, hidden_states)

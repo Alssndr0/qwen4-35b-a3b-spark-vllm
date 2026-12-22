@@ -1,0 +1,26 @@
+--- a/vllm/v1/worker/gpu/sample/sampler.py
++++ b/vllm/v1/worker/gpu/sample/sampler.py
+@@ -0,0 +1 @@
++# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/worker/gpu/sample/sampler.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
+@@ -39,0 +41 @@
++from vllm.vp_compact import COMPACT
+@@ -42,0 +45,2 @@
++    vp_logits_free = False  # set by the rejection sampler around its own call
++
+@@ -88,0 +93 @@
++        self.vp_plain = np.zeros(max_num_reqs, dtype=bool)  # requests that can be verified on the head's best tokens
+@@ -101,2 +106 @@
+-        may_mask = self.sampling_states.masks_logits(req_idx)
+-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
++        processed = self.thinking_budget_state.add_request(req_idx, sampling_params)
+@@ -104 +108,3 @@
+-            may_mask |= processor.add_request(req_idx, sampling_params)
++            processed |= processor.add_request(req_idx, sampling_params)
++        self.vp_plain[req_idx] = COMPACT.plain(sampling_params, processed)
++        may_mask = self.sampling_states.masks_logits(req_idx) or processed
+@@ -238,2 +244,3 @@
+-        # Copy logits to a new FP32 tensor.
+-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
++        # Copy logits to a new FP32 tensor, unless they are FP32 already and nobody reads them again.
++        if not (self.vp_logits_free and logits.dtype == torch.float32):
++            logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)

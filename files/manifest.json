@@ -6,13 +6,13 @@
    "path": "vllm/v1/worker/gpu/model_runner.py",
    "kind": "edit",
    "in": "cd497b5435cd4ef5641783b0df4d59911523cc6defa81d1d970ca5566db0e1d8",
-   "out": "d5fe427b69a9df25d6922fcf5352f0b11a7185b12b32612338c611cd1d695605",
+   "out": "97f15c8c74c81a12113d8eeea3c8c444d2f0adbde77f7a409457dba02fcb3916",
    "diff": "files/edits/vllm/v1/worker/gpu/model_runner.py.diff"
   },
   {
    "path": "vllm/campaign_vp_w8.py",
    "kind": "new",
-   "out": "baa74b84f5db6c57cbe02f2e7e8c7fb573758aad7a3c183bcbb4bc5aa4731b8b",
+   "out": "8351e989c5beaedb24008ab20bd04028684921ac6507689345d90012b6acb5dd",
    "file": "files/modules/vllm/campaign_vp_w8.py"
   },
   {
@@ -85,7 +85,7 @@
    "path": "vllm/v1/attention/backends/gdn_recoverssm.py",
    "kind": "edit",
    "in": "4444387cb30a7aabab3dd6911c8a9fc62707364a36216fba935a163a902f293c",
-   "out": "c6157a98339f8d8ae039a42361e8cda0033e9a8b20ee8d247a2f6de8245d51cc",
+   "out": "9770cb99ca80f8f7e00cedbdaf046b186d6e68b1036ecde19ffe47ead1f9030d",
    "diff": "files/edits/vllm/v1/attention/backends/gdn_recoverssm.py.diff"
   },
   {
@@ -119,7 +119,7 @@
    "path": "vllm/v1/worker/gpu/spec_decode/speculator.py",
    "kind": "edit",
    "in": "b00f1a443bc48bf9d4122081528463b051fe64b1d867fb8c450233390358f4e3",
-   "out": "5afba33c08221dcc3a2e1caa2f6d990e25f3a02618d4d888c802a30c3456806c",
+   "out": "45845d4e0cec25254c8316b9b85a1f3617531598d8053d19e39bb7ccf5985a51",
    "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/speculator.py.diff"
   },
   {
@@ -131,20 +131,8 @@
   {
    "path": "vllm/campaign_pf.py",
    "kind": "new",
-   "out": "cf214babd6d9b29ed319050b4f335d8748a4debfe5f9afaea30e56ef97ed228d",
+   "out": "c5da6056781c708215e83ce0ffae450686f8a26750d098f4247705af82418869",
    "file": "files/modules/vllm/campaign_pf.py"
-  },
-  {
-   "path": "vllm/campaign_pf_gdn.py",
-   "kind": "new",
-   "out": "18ae6cd4679e18d93f05588e51e0232aafb58a9de8461d4c9eac037670dd1087",
-   "file": "files/modules/vllm/campaign_pf_gdn.py"
-  },
-  {
-   "path": "vllm/campaign_humd.py",
-   "kind": "new",
-   "out": "40972d5b9ef18e0cda45cc57762b98072c0d3356b0402abe25171357428792a3",
-   "file": "files/modules/vllm/campaign_humd.py"
   },
   {
    "path": "vllm/v1/core/single_type_kv_cache_manager.py",
@@ -176,14 +164,14 @@
   {
    "path": "vllm/vp_drafts.py",
    "kind": "new",
-   "out": "fa9f64da77c399ec0f574d2052d5040ebf03ce141b19d200189fc83b3fdc76fd",
+   "out": "57a252987facb222b36eca243d39f1f7e14544b33fa5156dcbbfe865509deef2",
    "file": "files/modules/vllm/vp_drafts.py"
   },
   {
    "path": "vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py",
    "kind": "edit",
    "in": "4da44961cbf751814360b36137a94366647aa3e0d4106d56f53407b3ab116f80",
-   "out": "a32ac57449f1959a6da1049ee2a29f3ceed884eb444c38cc88fc86201086c084",
+   "out": "ed8f4a531007818bf1c0904092fe1629a9d55483465dfe71be674808c45eec02",
    "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py.diff"
   },
   {
@@ -191,6 +179,59 @@
    "kind": "new",
    "out": "608b60562392cdef417e8a22c3a071d661f6fde9e25411f315e852deeb70fc5f",
    "file": "files/modules/vllm/vp_cutedsl_cache.py"
+  },
+  {
+   "path": "vllm/vp_weights.py",
+   "kind": "new",
+   "out": "ce966c66bf671319ed8da4dea4d49e0fcc5bfdceb1ad0537ecb7ca2f20a60f7e",
+   "file": "files/modules/vllm/vp_weights.py"
+  },
+  {
+   "path": "humming/config/config.py",
+   "kind": "edit",
+   "in": "cca0b7078364a3aa637788d4db713da90c93a957470191a700e0e98151641d42",
+   "out": "b8bc00d9b517bb1e08802ffe665620e957bfce15495b2a2e7673685db2cd0c91",
+   "diff": "files/edits/humming/config/config.py.diff"
+  },
+  {
+   "path": "humming/include/humming/epilogue/gmem_writer.cuh",
+   "kind": "edit",
+   "in": "c361f0da58ce26968a9a547aa66aaee24403ece9a92ea2a3d06e185a8dfd0009",
+   "out": "bdbe079c760a3552c0127dd08aaa640357569cb7378590db2ef5d5b8d8f5f44c",
+   "diff": "files/edits/humming/include/humming/epilogue/gmem_writer.cuh.diff"
+  },
+  {
+   "path": "vllm/vp_prefill.py",
+   "kind": "new",
+   "out": "d5e84fd46484fdfbbf01380d9e05c23ac2bb7bf17a7408a3c796ed324d1daabf",
+   "file": "files/modules/vllm/vp_prefill.py"
+  },
+  {
+   "path": "vllm/v1/worker/gpu/sample/sampler.py",
+   "kind": "edit",
+   "in": "c50478df49c67ce4fd761ed9fa2b5285757daa1c4696991d8d12ba2073a7858a",
+   "out": "8d709aa58d0d7b29b6616d9d3717abcc5e60d19eb0b0e6705b38554c930b4be8",
+   "diff": "files/edits/vllm/v1/worker/gpu/sample/sampler.py.diff"
+  },
+  {
+   "path": "vllm/v1/worker/gpu/spec_decode/rejection_sampler.py",
+   "kind": "edit",
+   "in": "65a0596c5f4d84730e01f7218f67fdcf0618ff1fcd380be66ab5653123d61cb4",
+   "out": "52f4dd5d9f31105c6415b32e2112aa7c9a7106c46cd136336aaf0bbacb92ca64",
+   "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py.diff"
+  },
+  {
+   "path": "vllm/vp_compact.py",
+   "kind": "new",
+   "out": "0543283bb8c74250206e83f7f2e07d11b0e8217ef4ca28ea8600e1b13fbc8c29",
+   "file": "files/modules/vllm/vp_compact.py"
+  },
+  {
+   "path": "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py",
+   "kind": "edit",
+   "in": "5059fa1d31b875a4b225a33a96c1357981b9882063ebd1da757ef5107deb3717",
+   "out": "3fd2fbd4a86f5598e662ae0cc283793f492a6db6b2a283b746f9781423e67e6e",
+   "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py.diff"
   }
  ]
 }

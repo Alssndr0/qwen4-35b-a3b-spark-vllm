@@ -1,0 +1,4 @@
+--- a/humming/config/config.py
++++ b/humming/config/config.py
+@@ -507,0 +508 @@
++    fuse_swiglu: bool = False  # indexed GEMM whose rows come in chunks of 8 gate and 8 value columns: writes SiLU(gate) * value, half as wide

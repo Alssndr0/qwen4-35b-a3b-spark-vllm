@@ -140,11 +140,12 @@ _STRIP_MINM = int(os.environ.get("VP_PF2_STRIP_MINM", "0"))
 _st = {"hcf": 0, "hcf_off": 0, "crop": 0, "crop_off": 0, "gnz": 0, "gnz_off": 0, "det": 0, "det_off": 0, "dumped": 0, "flips": 0,
        "silu": 0, "silu_off": 0, "silu_skip": 0, "dpack": 0, "dpack_off": 0, "qsa2": 0, "qsa4": 0, "qsa_off": 0, "w8pf": 0, "cv": 0, "cv_off": 0, "cv_skip": 0,
        "tfix": 0, "tfix_off": 0, "humd": 0, "humd_off": 0, "humd_skip": 0, "humd_lost": 0, "humd_align": 0, "hcf2": 0, "hcft": 0,
-       "wf": 0, "wf_defer": 0, "wf_flush": 0, "wf_mismatch": 0, "wf_stale": 0, "cv3": 0, "cv4": 0,
+       "vphc": 0, "wf": 0, "wf_defer": 0, "wf_flush": 0, "wf_mismatch": 0, "wf_stale": 0, "cv3": 0, "cv4": 0,
        "ske": 0, "ske_off": 0, "ske_na": 0, "hg2": 0, "hg2_off": 0, "hg2t": 0, "qsalo": 0, "qsalo_off": 0}
 _DUMPDIR = os.environ.get("VP_PF_DUMP", "")
 _DUMP = {"left": 0, "gen": None, "n": 0}
 _CROP = {"rows": None}
+_VP = bool(os.environ.get("VP_WEIGHTS"))  # this recipe's own weight files (vp_weights.py)
 
 
 def _log(msg):
@@ -382,17 +383,32 @@ def hcf_combine_and_mix(mod, hidden_states, prev_block_output, prev_injection):
     return hcf1_combine_and_mix(mod, hidden_states, prev_block_output, prev_injection)
 
 
+from vllm import vp_prefill  # noqa: E402
+
+
+def vp_combine_and_mix(mod, hidden_states, prev_block_output, prev_injection, w, wd, ninj):
+    """HCF with the experts' weighted sum inside the combine (vp_prefill.combine)."""
+    _st["vphc"] += 1
+    hc, m = mod.hc_count, hidden_states.shape[0]
+    rows, topk_w = wf_take(prev_block_output)
+    out, rrms = vp_prefill.combine(hidden_states, prev_block_output, prev_injection, mod.config.rms_norm_eps, hc, rows, topk_w)
+    low, inj = hcft_down(out, rrms, w, wd, mod.hc_lowrank, ninj, hc, _pick(_DNT, m))
+    return out, pf_upmix(low, out, rrms, w, mod.input_mix_weight_up.weight, hc, _pick(_K3T, m)), inj
+
+
 def hcf1_combine_and_mix(mod, hidden_states, prev_block_output, prev_injection):
     """GatedResidual.combine_and_mix for prefill rows (same returns: new multi-stream state, block input, inject)."""
     _st["hcf"] += 1
     if _st["hcf"] == 1:
         _log(f"first HCF call: M {hidden_states.shape[0]}, use_combine {mod.use_combine}, down {_DOWN}, mix {_MIX}")
-    out, rrms = wf_combine(hidden_states, prev_block_output, prev_injection, mod.config.rms_norm_eps, mod.hc_count)
     w = mod.hc_norm.weight
     if mod.use_combine:
         wd, ninj = mod.input_mix_weight_down_block_inject.weight, mod.hc_count
     else:
         wd, ninj = mod.input_mix_weight_down.weight, 0
+    if _VP:
+        return vp_combine_and_mix(mod, hidden_states, prev_block_output, prev_injection, w, wd, ninj)
+    out, rrms = wf_combine(hidden_states, prev_block_output, prev_injection, mod.config.rms_norm_eps, mod.hc_count)
     if _ITEMS["hcft"]:
         _st["hcft"] += 1
         m = out.shape[0]
@@ -489,8 +505,46 @@ def wf_flush():
         return
     _WF["p"] = None
     output, rows, topk_w, topk_ids, gs_m, S = p
-    _HS.wsum(rows, topk_w, topk_ids, gs_m, output, S)
+    if gs_m is None:
+        _plain_sum(output, rows, topk_w, topk_ids)
+    else:
+        _HS.wsum(rows, topk_w, topk_ids, gs_m, output, S)
     _st["wf_flush"] += 1
+
+
+def _plain_sum(output, rows, topk_w, topk_ids):
+    from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+    moe_fused_mul_sum(inputs=rows.view(*topk_w.shape, output.shape[1]), topk_weights=topk_w, topk_ids=topk_ids, expert_map=None, outputs=output)
+
+
+def vp_sum(output, rows, topk_w, topk_ids):
+    """The weighted sum of vp_weights' expert rows: left to the next hyper-connection combine when that one takes it, else done now."""
+    m = output.shape[0]
+    if _WF["p"] is not None:
+        _st["wf_stale"] += 1
+        wf_flush()
+    if (_VP and _ITEMS["wf"] and _ITEMS["hcf"] and not _ITEMS["hcf2"] and m >= max(_MINM, _HCF_MINM) and not _TAP["on"]
+            and output.dim() == 2 and rows.is_contiguous() and topk_w.is_contiguous()):
+        _WF["p"] = (output, rows, topk_w, topk_ids, None, None)
+        _st["wf_defer"] += 1
+        return
+    _plain_sum(output, rows, topk_w, topk_ids)
+
+
+def wf_take(block_output):
+    """(rows, weights) of the open record if it is block_output's routed part and in vp_sum's form; anything else is summed now."""
+    p = _WF["p"]
+    if p is None:
+        return None, None
+    from vllm.models.qwen4_exp.nvidia.ops.hc import GatedSharedMoEOutput
+    o, r = p[0], getattr(block_output, "routed", None)
+    if (p[4] is None and isinstance(block_output, GatedSharedMoEOutput) and r.data_ptr() == o.data_ptr() and r.shape == o.shape
+            and r.stride() == o.stride()):
+        _WF["p"] = None
+        _st["wf"] += 1
+        return p[1], p[2]
+    wf_flush()
+    return None, None
 
 
 def wf_combine(residual, block_output, injection_logits, eps, hc_count):

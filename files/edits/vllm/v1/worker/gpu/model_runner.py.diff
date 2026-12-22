@@ -7,23 +7,28 @@
 +# Campaign 3 (ST1): hook for vp_cutedsl_cache.install before the warmup.
 @@ -19,0 +23 @@
 +import os
-@@ -32,0 +37,5 @@
+@@ -32,0 +37,7 @@
 +
++from vllm.vp_compact import COMPACT as _VP_COMPACT  # [VP-CL]
++_VP_STATE_STREAM = os.environ.get("VP_STATE_STREAM", "0") == "1"  # [VP-SS] the recurrent-state commit beside the drafter
 +_PF = None  # pf-v1 (campaign 2): exact prefill items
 +if os.environ.get("VP_PF"):
 +    import vllm.campaign_pf as _PF
 +from vllm.vp_drafts import DraftPolicy as _DraftPolicy  # copy drafts, confidence cutoff
-@@ -317 +326 @@
+@@ -224,0 +236,2 @@
++        self._vp_ss = None  # [VP-SS] (stream, start, done)
++        self._vp_ss_keep = None  # [VP-SS] tensors the commit in flight reads
+@@ -317 +330 @@
 -        )
 +        ) or _DraftPolicy.wanted()  # copy drafts scan the token history every step
-@@ -341,0 +351,6 @@
+@@ -341,0 +355,6 @@
 +            )
 +
 +        self.draft_policy: _DraftPolicy | None = None
 +        if self.speculator is not None and _DraftPolicy.wanted():
 +            self.draft_policy = _DraftPolicy(
 +                self.max_num_reqs, self.max_model_len, self.num_speculative_steps, self.max_num_tokens, self.device
-@@ -471,0 +487,7 @@
+@@ -471,0 +491,7 @@
 +            # campaign VP2 (qwen4-35b-spark): INT8 W8A16 target dense layers / LM head, after the drafter's head copy
 +            if any(__import__("os").environ.get(k, "0") not in ("", "0") for k in ("VP_W8_DENSE", "VP_W8_LMHEAD", "VP_W8_HC", "VP_W8_DRAFT")):
 +                from vllm.campaign_vp_w8 import convert_target
@@ -31,21 +36,58 @@
 +            if os.environ.get("VP_CUTE_CACHE"):  # campaign 3 ST1: CuTeDSL AOT disk cache (port of sfxnz's), before the warmup
 +                from vllm.vp_cutedsl_cache import install as _cute_cache_install
 +                logger.info("vp_cutedsl_cache: %s", _cute_cache_install())
-@@ -1641,0 +1664,5 @@
+@@ -1641,0 +1668,5 @@
 +        if self.draft_policy is not None and draft_tokens:
 +            self.draft_policy.mask_rows(
 +                self.input_buffers.input_ids[:num_tokens],
 +                None if batch_req_state.has_prefill else is_padding[:num_tokens],
 +            )
-@@ -2239,0 +2267,5 @@
+@@ -1779,0 +1811 @@
++            _VP_COMPACT.fits(self, input_batch, grammar_output)
+@@ -1865,3 +1897,29 @@
+-        self.model_state.postprocess_state(
+-            idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
+-        )
++        if not _VP_STATE_STREAM or self.pp_handler is not None:
++            self.model_state.postprocess_state(
++                idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
++            )
++            return
++        # [VP-SS] The recurrent-state commit (about 60 small kernels) reads nothing the drafter writes and writes nothing it reads: it runs
++        # on its own stream beside the drafter, and the next step waits for it (_join_state_stream). Everything it reads stays referenced
++        # until then, so that the main stream cannot reuse that memory under it.
++        self._join_state_stream()
++        if self._vp_ss is None:
++            self._vp_ss = (torch.cuda.Stream(), torch.cuda.Event(), torch.cuda.Event())
++        stream, start, done = self._vp_ss
++        rs = getattr(self.model_state, "recoverssm", None)
++        keep = (idx_mapping, sampled_tokens, num_sampled, num_rejected, query_start_loc, rs._step if rs is not None else None)
++        start.record()
++        with torch.cuda.stream(stream):
++            start.wait()
++            self.model_state.postprocess_state(
++                idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
++            )
++            done.record()
++        self._vp_ss_keep = keep
++        if self.speculator is not None:
++            self.speculator._vp_ss = self._vp_ss  # the acceptance statistics of prepare_propose() run there too
++
++    def _join_state_stream(self) -> None:  # [VP-SS]
++        if self._vp_ss_keep is not None:
++            self._vp_ss[2].wait()
++            self._vp_ss_keep = None
+@@ -1889,0 +1948 @@
++        self._join_state_stream()  # [VP-SS]
+@@ -2239,0 +2299,5 @@
 +                    if _PF is not None:  # pf-v1 PF1: the logits rows, unless a request scores its prompt
 +                        plw = self.prompt_logprobs_worker
 +                        if plw is None or (not plw.token_id_scores and not np.any(
 +                                plw.uses_prompt_logprobs[input_batch.idx_mapping_np])):
 +                            _PF.set_crop_rows(input_batch.logits_indices)
-@@ -2242,0 +2275,2 @@
+@@ -2242,0 +2307,2 @@
 +        if self.draft_policy is not None:
 +            self.draft_policy.restore_rows(self.input_buffers.input_ids)  # the sampler reads the drafts from here
-@@ -2478,0 +2513,2 @@
+@@ -2478,0 +2545,2 @@
 +            if self.draft_policy is not None and num_spec_tokens > 0:
 +                self.draft_policy.apply(input_batch, num_sampled, self.req_states, draft_tokens, self.speculator)

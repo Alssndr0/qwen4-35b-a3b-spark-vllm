@@ -7,3 +7,12 @@
 +    from vllm.vp_bcfree import install as _vp_bcfree_install
 +    _vp_bcfree_install()
 +
+@@ -700 +705,7 @@
+-            _mbx_depth.observe(idx_mapping, num_sampled, num_rejected)
++            side = getattr(self, "_vp_ss", None)  # [VP-SS] the runner's state stream, while its tensors are kept alive
++            if side is None:
++                _mbx_depth.observe(idx_mapping, num_sampled, num_rejected)
++            else:
++                with torch.cuda.stream(side[0]):
++                    _mbx_depth.observe(idx_mapping, num_sampled, num_rejected)
++                    side[2].record()

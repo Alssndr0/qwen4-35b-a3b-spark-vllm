@@ -1,12 +1,35 @@
 --- a/vllm/v1/attention/backends/gdn_recoverssm.py
 +++ b/vllm/v1/attention/backends/gdn_recoverssm.py
-@@ -0,0 +1,2 @@
+@@ -0,0 +1,3 @@
 +# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/attention/backends/gdn_recoverssm.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
 +# Modified for campaign 2 (VP-CV1): the spec rows (CPU) stashed on the metadata.
-@@ -175 +177 @@
++# Modified for campaign 4 (VP-GM): layer groups share one batch metadata.
+@@ -11 +14,2 @@
+-from dataclasses import dataclass, field, fields
++import os
++from dataclasses import dataclass, field, fields, replace
+@@ -91,0 +96,17 @@
++        # [VP-GM] the layer groups differ only in their state indices: the later ones take the first group's batch metadata
++        # (update_block_table), in graphs too, instead of building and copying the same tensors again.
++        if os.environ.get("VP_GROUP_META", "0") == "1" and device.type == "cuda":
++            self.supports_update_block_table = True
++            self.mamba_aligned_state_indices = None
++
++    def update_block_table(self, metadata, blk_table, slot_mapping):  # [VP-GM]
++        md = super().update_block_table(metadata, blk_table, slot_mapping)
++        c = metadata.recoverssm_commit
++        if c is not None:
++            md.spec_state_indices_tensor = md.spec_state_indices_tensor[:, :1]
++            md.recoverssm_commit = replace(
++                c, state_indices=md.spec_state_indices_tensor,
++                block_table=None if c.block_table is None else blk_table)
++            md.recoverssm_context = self._get_context()
++        md.vp_cv1_rows = metadata.vp_cv1_rows
++        return md
+@@ -175 +196 @@
 -        return GDNRecoverSSMMetadata(
 +        md = GDNRecoverSSMMetadata(
-@@ -179,0 +182,3 @@
+@@ -179,0 +201,3 @@
 +        # [VP-CV1] the spec rows in batch order (CPU), for the model state's request bookkeeping
 +        md.vp_cv1_rows = rows if commit is not None else None
 +        return md

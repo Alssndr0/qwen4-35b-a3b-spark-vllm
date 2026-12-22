@@ -1,0 +1,47 @@
+--- a/humming/include/humming/epilogue/gmem_writer.cuh
++++ b/humming/include/humming/epilogue/gmem_writer.cuh
+@@ -164,0 +165,39 @@
++  // Columns come in chunks of 8 gate and 8 value columns. The product is taken on the rounded outputs, as a separate activation kernel would.
++  template <uint32_t kRows, uint32_t kColumns, uint32_t kStorageRows>
++  CUDA_INLINE void write_swiglu(uint32_t first_row, uint32_t first_column, uint32_t buffer_offset, uint32_t valid_rows) {
++    static_assert(kIsIndexedGemm && !kUseStreamK && PadShape::N == 0 && std::is_same<ElementC, BFloat16>::value);
++    constexpr uint32_t total_write_int4s = kRows * kColumns / 16;
++    constexpr uint32_t iters = CEIL_DIV(total_write_int4s, kNumMathThreads);
++    uint32_t smem_base = offsetof(SharedStorage, reduce) / 128 % 8;
++
++    PRAGMA_UNROLL
++    for (uint32_t i = 0; i < iters; i++) {
++      uint32_t index = ctx.math_thread_id() + kNumMathThreads * i;
++      if (index < total_write_int4s) {
++        uint32_t local_row = index / 4 % kRows;
++        if (local_row >= valid_rows) continue;
++        uint32_t column_block = index / (4 * kRows);
++        uint32_t pair = index % 4;
++        uint32_t smem_row = (first_column / 64 + column_block) * kStorageRows + local_row;
++        uint32_t swizzle = (smem_row + smem_base) % 8;
++        uint32_t gmem_row = get_output_row_index(first_row + local_row);
++        if (gmem_row >= output_shape_m) continue;
++        int4 gate = ctx.smem.reduce[buffer_offset + smem_row * 8 + ((pair * 2) ^ swizzle)];
++        int4 value = ctx.smem.reduce[buffer_offset + smem_row * 8 + ((pair * 2 + 1) ^ swizzle)];
++        const uint32_t *g = reinterpret_cast<const uint32_t *>(&gate);
++        const uint32_t *v = reinterpret_cast<const uint32_t *>(&value);
++        int4 out;
++        uint32_t *o = reinterpret_cast<uint32_t *>(&out);
++        PRAGMA_UNROLL
++        for (uint32_t j = 0; j < 4; j++) {
++          float g0 = __uint_as_float(g[j] << 16), g1 = __uint_as_float(g[j] & 0xffff0000u);
++          float v0 = __uint_as_float(v[j] << 16), v1 = __uint_as_float(v[j] & 0xffff0000u);
++          uint32_t s;  // SiLU rounded to BF16, then the product: vLLM's act_and_mul_kernel, bit for bit
++          asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(s) : "f"(g1 / (1.0f + expf(-g1))), "f"(g0 / (1.0f + expf(-g0))));
++          asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(o[j]) : "f"(__uint_as_float(s & 0xffff0000u) * v1), "f"(__uint_as_float(s << 16) * v0));
++        }
++        gmem_ptr_raw[gmem_row * (ProblemShape::N / 16) + (col_offset + first_column) / 16 + column_block * 4 + pair] = out;
++      }
++    }
++  }
++
+@@ -168,0 +208,4 @@
++    if constexpr (Ctx::kFuseSwiglu) {
++      write_swiglu<kRows, kColumns, kStorageRows>(first_row, first_column, buffer_offset, valid_rows);
++      return;
++    }

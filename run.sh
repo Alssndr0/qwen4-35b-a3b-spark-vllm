@@ -7,9 +7,10 @@
 #   PORT=8000 HOST=127.0.0.1     where the API listens (HOST=0.0.0.0 exposes it on your network)
 #   GPU_UTIL=0.80                share of memory the serve takes (lower leaves room for other apps; smaller KV pool)
 #   TARGET_DIR=/path DRAFT_DIR=/path   use model copies you already have (same revisions; checked by sha256)
+#   WEIGHTS_DIR=/path           where this recipe's own weight files are kept (default models/spark-weights)
 #   DRAFT_VOCAB=/path/list.pt   the tokens the drafter may propose (default files/data/hot49152_mix.pt, picked for code;
 #                               ./draft-vocab.sh builds one from your own text; off = the full vocabulary, slower drafts)
-# Needs: docker with the NVIDIA runtime, about 75 GB of disk (45 GB models, a 27 GB image), and no other GPU job.
+# Needs: docker with the NVIDIA runtime, about 95 GB of disk (66 GB of weights, a 27 GB image), and no other GPU job.
 set -euo pipefail
 cd "$(dirname "$0")"
 K="$(pwd)"
@@ -18,12 +19,15 @@ TARGET_REPO=RadixArk/Qwen4-35B-A3B-NVFP4
 TARGET_REV=7d83fac3c8f038eebf69d6373e332853fb5001a7      # the revisions measured
 DRAFT_REPO=RadixArk/Qwen4-35B-A3B-Dflash2
 DRAFT_REV=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
+# This recipe's own weight files: the target's dense layers, head and experts, quantized with GPTQ (PATCHES.md, Weights).
+WEIGHTS_URL=https://github.com/Alssndr0/qwen4-35b-a3b-spark-vllm/releases/download/weights-1
 IMAGE=myllmbox/qwen4-35b-a3b-vllm:v1@sha256:0ce8fa44f839e35f36d061eac777957f6a6a112efb13aace53304572237e6b34
 PORT="${PORT:-8000}"
 HOST="${HOST:-127.0.0.1}"
 NAME="${NAME:-qwen4-35b-a3b}"
 TARGET_DIR="${TARGET_DIR:-$K/models/Qwen4-35B-A3B-NVFP4}"
 DRAFT_DIR="${DRAFT_DIR:-$K/models/Qwen4-35B-A3B-Dflash2}"
+WEIGHTS_DIR="${WEIGHTS_DIR:-$K/models/spark-weights}"
 GPU_UTIL="${GPU_UTIL:-0.80}"
 CPUSET="${CPUSET:-5-9,15-19}"      # the GB10's ten Cortex-X925 cores; the other ten are slower A725 cores
 DRAFT_VOCAB="${DRAFT_VOCAB:-$K/files/data/hot49152_mix.pt}"
@@ -53,13 +57,18 @@ ENVS=(
   -e MALLOC_TRIM_THRESHOLD_=131072
   -e 'VP_W8_DENSE=^(?!.*(visual|mtp)).*\.(linear_attn\.(in_proj_qkvz|out_proj)|self_attn\.(qkv_proj|o_proj)|mlp\.shared_expert\.(gate_up_proj|down_proj)|ple\.kv_proj|indexer\.index_qk_proj)$'
   -e VP_W8_LMHEAD=1
+  -e VP_WEIGHTS=/spark-weights
+  -e VP_HEAD_K=256
+  -e VP_HEAD_LOW_K=512
+  -e VP_COMPACT=1
+  -e VP_DRAFT_BITS=5
+  -e VP_STATE_STREAM=1
+  -e VP_GROUP_META=1
   -e VP_W8_HC=1
   -e VP_W8_HC_MAXM=128
   -e VP_PFC=1
   -e MBX_SIDECAR=1
   -e MBX_SMOOTH_FILE=/cache/mbx-smooth.json
-  -e 'VP_W8_DRAFT=\.(fc|mlp\.(gate_up_proj|down_proj)|self_attn\.(qkv_proj|o_proj))$'
-  -e VP_W8_DRAFT_MAXM=128
   -e VP_HCMIX=512,32,256,32,4,3
   -e 'VP_DA1B=1:3,16,16,32,4,1;2:3,16,16,32,4,1;4:3,16,8,32,4,1;8:3,64,4,32,4,2;12:2,32,1,64,4,2;64:2,32,1,64,4,2'
   -e VP_CV1=1
@@ -69,23 +78,16 @@ ENVS=(
   -e VP_GV3=4
   -e 'VP_W8_MID_EXTRA=24:256x8192=gemm,16,32,256,4,4|2048x2048=wide,32,512,4,2|2048x6144=wide,32,256,8,3|2560x2048=wide,32,512,8,2;48:256x8192=gemm,16,32,256,4,4|2048x2048=wide,64,256,8,3|2048x6144=wide,64,256,8,3|2560x2048=wide,32,128,8,3'
   -e VP_BCFREE=verify
-  -e VP_PF=det,dpack,gnz,silu,hcf,qsa4,cv,w8pf,hcft,cv4,ske,qsalo,humd,wf,hg2,hg2t
+  -e VP_PF=det,gnz,hcf,hcft,wf,qsa4,qsalo
   -e VP_PF_LIVE=
   -e VP_PF_DOWN=64,64,4,3
   -e VP_PF_MIX=32,256,32,4,3
   -e VP_PF_DET_BR=1
   -e VP_PF_DET_WARPS=8
-  -e VP_PF_SILU_SO=/pfk/pf-silu/pf_marlin.so
   -e VP_PF_QSA_DIR=/recipe/files/kernels/pf-qsa
   -e PF_QSA_SO=/pfk/pf-qsa/libpfqsa.so
   -e PF_QSA_SO_G4=/pfk/pf-qsa/libpfqsa_g4.so
-  -e VP_W8_PF=1
-  -e VP_PF_HCF2_MINM=512
-  -e VP_PF_CV4_T=2048
-  -e VP_PF_SKE_SO=/pfk/pf-silu2/pf_marlin2.so
-  -e 'VP_PF_HG2={"raster_group_m": 16}'
-  -e VP_PF_HG2_MINR=32768
-  -e 'VP_PF_HG2T=[[11008, 32000, {"raster_group_m": 4, "num_ctas_per_sm": 2, "num_stages": 2}], [32000, 98304, {"raster_group_m": 8, "num_ctas_per_sm": 2, "num_stages": 2}], [98304, 1073741824, {"raster_group_m": 16}]]'
+  -e VP_PF_HCF_MINM=1024
   -e VP_PF_QSA_LO=512
   -e PF_QSA_MIN_ROWS=512
   -e HUMMING_CACHE_DIR=/cache/humming
@@ -133,7 +135,7 @@ if [ "$DRAFT_VOCAB" != off ]; then
   DATA=(-v "$(realpath "$DRAFT_VOCAB"):/draftvocab/hot.pt:ro")
 fi
 
-# This recipe's own CUDA kernels (files/kernels, see PATCHES.md) are built from source once, inside the image (its nvcc;
+# This recipe's own CUDA kernel (files/kernels, see PATCHES.md) is built from source once, inside the image (its nvcc;
 # no GPU needed), into cache/kernels/<hash of their sources>, which the serve mounts read-only at /pfk.
 KH=$(cd "$K/files/kernels" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)
 KB="$K/cache/kernels/$KH"
@@ -145,6 +147,7 @@ CMD=(docker run -d --name "$NAME" --gpus all --ipc=host ${CPUSET:+--cpuset-cpus 
   -e FLASHINFER_WORKSPACE_BASE=/cache/flashinfer-workspace -e VLLM_CACHE_ROOT=/cache/vllm-cache "${ENVS[@]}"
   -v "$K/cache:/cache"
   -v "$TARGET_DIR:/models/Qwen4-35B-A3B-NVFP4:ro" -v "$DRAFT_DIR:/models/Qwen4-35B-A3B-Dflash2:ro"
+  -v "$WEIGHTS_DIR:/spark-weights:ro"
   -v "$K/files:/recipe/files:ro" -v "$KB:/pfk:ro" "${DATA[@]}"
   --entrypoint python3 "$IMAGE" /recipe/files/apply.py
   /models/Qwen4-35B-A3B-NVFP4 --port 8000 "${ARGS[@]}")
@@ -167,15 +170,24 @@ check() {  # sha256 of every model file against assets.sha256
     case "$path" in
       Qwen4-35B-A3B-NVFP4/*) f="$TARGET_DIR/${path#Qwen4-35B-A3B-NVFP4/}" ;;
       Qwen4-35B-A3B-Dflash2/*) f="$DRAFT_DIR/${path#Qwen4-35B-A3B-Dflash2/}" ;;
+      spark-weights/*) f="$WEIGHTS_DIR/${path#spark-weights/}" ;;
     esac
     [ -f "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sum" ] || { echo "✗ $path missing or different"; ok=0; }
   done < "$K/assets.sha256"
   [ $ok = 1 ]
 }
-STAMP="$K/models/.sha256-ok-$(echo "$TARGET_DIR $DRAFT_DIR" | sha256sum | cut -c1-12)"
+STAMP="$K/models/.sha256-ok-$({ echo "$TARGET_DIR $DRAFT_DIR $WEIGHTS_DIR"; cat "$K/assets.sha256"; } | sha256sum | cut -c1-12)"
 if [ ! -f "$STAMP" ]; then
-  [ -f "$TARGET_DIR/config.json" ] || { echo "· fetching $TARGET_REPO at the measured revision (44 GB, resumable)"; hf_get "$TARGET_REPO" "$TARGET_REV" "$TARGET_DIR"; }
+  [ -f "$TARGET_DIR/config.json" ] || { echo "· fetching $TARGET_REPO at the measured revision (47 GB, resumable)"; hf_get "$TARGET_REPO" "$TARGET_REV" "$TARGET_DIR"; }
   [ -f "$DRAFT_DIR/config.json" ] || { echo "· fetching $DRAFT_REPO at the measured revision (0.8 GB)"; hf_get "$DRAFT_REPO" "$DRAFT_REV" "$DRAFT_DIR"; }
+  mkdir -p "$WEIGHTS_DIR"
+  while read -r _ path; do
+    case "$path" in spark-weights/*) ;; *) continue ;; esac
+    f="$WEIGHTS_DIR/${path#spark-weights/}"
+    [ -f "$f" ] && continue
+    echo "· fetching ${path#spark-weights/} from this repository's release"
+    curl -fL --retry 5 --retry-delay 5 -C - -o "$f.part" "$WEIGHTS_URL/${path#spark-weights/}" && mv "$f.part" "$f" || { echo "✗ download failed; rerun to resume"; exit 1; }
+  done < "$K/assets.sha256"
   echo "· checking sha256 (a few minutes)"
   check || { echo "✗ checksum mismatch: delete the bad files and rerun"; exit 1; }
   touch "$STAMP"
@@ -190,9 +202,7 @@ kbuild() {  # NAME CMD...: runs CMD in the image with files/kernels/NAME at /k a
     || { echo "✗ building $name failed; the log is $KB/$name/build.log"; exit 1; }
 }
 if [ ! -f "$KB/ok" ]; then
-  echo "· building this recipe's CUDA kernels (first run only, a few minutes)"
-  kbuild pf-silu PF_SILU_VARIANT=1 PF_BUILD_DIR=/out python3 -I /k/build_ext.py
-  kbuild pf-silu2 PF_SILU_VARIANT=1 PF_BUILD_DIR=/out python3 -I /k/build_ext.py
+  echo "· building this recipe's CUDA kernel (first run only, a minute or two)"
   kbuild pf-qsa PF_QSA_BUILD=/tmp/pfqsa python3 -I -c 'import shutil, sys; sys.path.insert(0, "/k"); import pfqsa
 shutil.copy(pfqsa.build(), "/out/libpfqsa.so")
 shutil.copy(pfqsa.build(units=pfqsa.UNITS_G4, deps=pfqsa.DEPS_G4, name="libpfqsa_g4.so"), "/out/libpfqsa_g4.so")'
@@ -213,7 +223,7 @@ for t in $(seq 0 5 120); do
   [ "$t" = 120 ] && { echo "✗ only ${avail} GiB available after 120 s (the serve needs about 100): is another GPU job running?"; exit 1; }
   sleep 5
 done
-evict() { find "$(readlink -f "$TARGET_DIR")" "$(readlink -f "$DRAFT_DIR")" -name '*.safetensors' -exec dd if={} iflag=nocache count=0 status=none \; 2>/dev/null || true; }
+evict() { find "$(readlink -f "$TARGET_DIR")" "$(readlink -f "$DRAFT_DIR")" "$(readlink -f "$WEIGHTS_DIR")" -name '*.safetensors' -exec dd if={} iflag=nocache count=0 status=none \; 2>/dev/null || true; }
 evict
 "${CMD[@]}" >/dev/null
 echo "· booting, about 1.5 minutes on a warm cache (the first boot compiles kernels, about 4 minutes); ./view.sh follows the log"
