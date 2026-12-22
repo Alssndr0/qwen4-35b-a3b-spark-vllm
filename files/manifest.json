@@ -138,7 +138,7 @@
    "path": "vllm/v1/core/single_type_kv_cache_manager.py",
    "kind": "edit",
    "in": "19d5a18dd317a20dfd27be33a8c506e479e2a14d5f9c08d6faacdf7cffe48ebb",
-   "out": "e5a6713ebf019a7a5a14b197a2468ca957d9f341d120841c23edd4a1a472470e",
+   "out": "73522379671b08201b076a166c58b325a160628c02f7520efa31a1ea45370eee",
    "diff": "files/edits/vllm/v1/core/single_type_kv_cache_manager.py.diff"
   },
   {

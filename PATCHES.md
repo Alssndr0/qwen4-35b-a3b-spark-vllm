@@ -150,7 +150,7 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 | `vllm/v1/attention/ops/triton_unified_attention.py` | edit | +103, -3 | The `VP_DA1B` launch table for the drafter's attention [DA1b]. |
 | `vllm/models/qwen4_exp/nvidia/model.py` | edit | +209, -4 | The page layout without the record [VP-PFC], the layer-sliced prefill hook [VP-SL], and the prefill hooks of the exact items. |
 | `vllm/models/qwen4_exp/nvidia/hyperconnection.py` | edit | +55 | The fused up + gate mix on sm12x from `VP_HCMIX` [HM1]; prefill rows take the chain of [HCF]. |
-| `vllm/v1/core/single_type_kv_cache_manager.py` | edit | +345, -3 | 64-token hits for the drafter [PMU-D]; the spare state pages and the publication of a reply's 64-token point [RR, RR2]; the drafter blocks of block-crossing replies [XB-g3]. |
+| `vllm/v1/core/single_type_kv_cache_manager.py` | edit | +355, -3 | 64-token hits for the drafter [PMU-D]; the spare state pages and the publication of a reply's 64-token point [RR, RR2]; the drafter blocks of block-crossing replies, with the prompt's own key kept [XB-g3, TKEY]. |
 | `vllm/v1/core/sched/scheduler.py` | edit | +58, -2 | No extra chunk for the tail checkpoint [PMU-D2]; no junction stop on follow-up turns [JX]; a live chunk cap that only tuning probes used, inert without `VP_CK_LIVE` [CK]. |
 | `mbx_sched.py` | new | | The scheduler with the pacing policies (a port of the one in [qwen38-flash-coder](https://github.com/Alssndr0/qwen38-flash-coder)). |
 | `mbx_sidecar.py` | new | | The worker side of layer-sliced prefill (same origin). It also tells the sync-free count which steps carry a slice [BCF]. |
@@ -197,7 +197,9 @@ changes let the next turn start much later:
   old prompt's end is kept beside the new one [RRK], so a next turn that does not repeat the reply (a client that
   edits it, or a template that drops the reasoning after a new user message) still hits where it did before.
 - **Drafter blocks of block-crossing replies** [XB-g3]: when a reply crosses a page boundary, the drafter's blocks
-  below that point are cached too, so those turns hit as well.
+  below that point are cached too, so those turns hit as well. The block that holds the old prompt's end keeps its key
+  there beside the new one [TKEY]: without it, a next turn that changes or retries such a reply finds no common entry
+  and reads the whole prompt again (3.4 s instead of 0.1 s at 25,000 tokens).
 - **One chunk per follow-up turn** [JX]: the scheduler no longer stops a short follow-up prompt at the old cache
   junction, which split it into two forward passes.
 
@@ -342,6 +344,8 @@ computation was split, as with any prefix-cache hit. Measured at the reuse point
 a hit inside the reply is as close to cold as an ordinary 64-token prompt hit at the same point (mean KL over the
 first 50 tokens 0.087 against 0.088, top-1 agreement 82.2 % against 83.1 %), and repeated hits at the same point
 agree with each other (within 10^-6 KL, checked with the ties of the sparse-attention top-k broken in a fixed order).
+After a reply that crossed a page, the old prompt's end reads as it does after a one-token reply: 10.9 of 641 rows differ at
+all, against 10.7 between plain repeats, by at most 0.00024 in log-probability in both, with the same top token everywhere.
 Follow-up forwards shorter than 512 rows are not bit-reproducible run to run on this stack, with
 or without reuse (their sparse-attention sums are not sorted).
 

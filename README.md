@@ -67,17 +67,19 @@ A short prompt's first token arrives in 60 ms. The first prompt of each new size
 
 ### Coding agents
 
-Five recorded coding-agent sessions (OpenCode and Pi), 38 requests and about 667,000 prompt tokens, replayed in order at temperature 1, one at a time, twice:
+Five recorded coding-agent sessions (OpenCode and Pi), 38 requests and about 667,000 prompt tokens, replayed in order at temperature 1, one at a time:
 
 | Measure | Value |
 |---|---|
-| Total time the agent waited | 115 and 121 s |
-| Of which, waiting for first tokens | 15.7 and 20.0 s |
-| Generation speed | 172 and 171 tok/s |
-| Prompt tokens served from the cache | 87 and 82 % |
+| Total time the agent waited | 118 s |
+| Of which, waiting for first tokens | 15.2 s |
+| Generation speed | 168 tok/s |
+| Prompt tokens served from the cache | 87 % |
 | Time per decode step (18 of these requests, temperature 0) | 19.4 ms, 3.7 tokens per step |
 
-An agent sends its whole conversation again on every turn. The cache keeps the model's own last reply, so the next turn computes only what is new. Measured in a closed loop on the same sessions (turns of about 22,000 prompt tokens on average): first token in 138 ms, 437 tokens computed per turn. If a client rewrites the reply before sending it back, the turn falls back to an earlier cache entry, and when the reply crossed a cache page (1,344 tokens) that entry can lie far back. The replay sends the recorded replies, not the model's own, and in its second run one such turn read 35,000 tokens again, which is the 5 s between the two.
+An agent sends its whole conversation again on every turn. The cache keeps the model's own last reply, so the next turn computes only what is new. Measured in a closed loop on the same sessions (turns of about 22,000 prompt tokens on average): first token in 140 ms, 452 tokens computed per turn.
+
+A turn that does not repeat the reply (an edited reply, a retry, a reply that was cut off) starts again from the end of the old prompt: with prompts of 9,000 to 25,000 tokens the next first token came after 65 to 175 ms. Some prompts keep no entry at their very end; the next turn then reads up to one cache page (1,344 tokens) more, about 0.25 s in all.
 
 Agents also repeat text they have already seen, such as file contents and paths. When the last tokens match an earlier place in the conversation, the serve can propose the text that followed there instead of the drafter's tokens, and it leaves out drafted tokens that are unlikely to be accepted. Both are explained in [PATCHES.md](PATCHES.md#copy-drafts-and-confidence-cutoff).
 

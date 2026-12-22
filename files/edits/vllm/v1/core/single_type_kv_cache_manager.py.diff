@@ -1,15 +1,16 @@
 --- a/vllm/v1/core/single_type_kv_cache_manager.py
 +++ b/vllm/v1/core/single_type_kv_cache_manager.py
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,5 @@
 +# Modified by github.com/Alssndr0/qwen4-35b-a3b-spark-vllm from vllm/v1/core/single_type_kv_cache_manager.py in the myllmbox/qwen4-35b-a3b-vllm:v1 image (vLLM f247de72b); changes listed in PATCHES.md.
 +# Modified for tuning campaign 2: [VP-PMU] (DFlash fine-grained hits) and [VP-RR] / [VP-RR2] (reply reuse; inert unless VP_RR=1); [VP-RR3] RR2 + publication trace (VP_RR2_TRACE=1);
 +# [VP-XBG3] XB-g (drafter tails at RR's g, stock b state suppressed with XB on) on RR2 (DECISIONS 2026-12-09 XB-g2).
 +# [VP-RRK] RR's attention / drafter key at g is added beside the block's shorter prompt-tail key (DECISIONS 2026-12-09 RRK).
-@@ -3,0 +8 @@
++# [VP-TKEY] XB's full-page drafter key is added beside that prompt-tail key too (DECISIONS 2026-12-22 TKEY).
+@@ -3,0 +9 @@
 +import os
-@@ -21,0 +27 @@
+@@ -21,0 +28 @@
 +    make_block_hash_with_group_id,
-@@ -37,0 +44,155 @@
+@@ -37,0 +45,164 @@
 +
 +# [VP-RR] (DECISIONS 2026-12-09 RR) reply reuse: when a request finishes, publish the prefix-cache entry at the largest
 +# hash-grid position g <= num_tokens - 1 whose recurrent state the RecoverSSM commit wrote during decode into the
@@ -161,21 +162,30 @@
 +            blk = blocks[j]
 +            if blk.block_hash is not None and blk.block_hash_num_tokens == (j + 1) * bs:
 +                continue
++            if blk.block_hash is not None:
++                # [VP-TKEY] cache_full_blocks would drop the block's shorter key (the prompt tail's): a next prompt that
++                # does not repeat this reply (an edit, a retry) would then find no drafter blocks at the old prompt's
++                # end and read the whole prompt again. Rows below that key are never rewritten: add the full key beside.
++                full = pool._get_partial_block_hash(request, (j + 1) * bs)
++                pool._insert_block_hash(make_block_hash_with_group_id(full, manager.kv_cache_group_id), blk,
++                                        num_tokens=(j + 1) * bs)
++                _vp_rr_count("xb-cached-kept", manager.kv_cache_group_id, h, request)
++                continue
 +            pool.cache_full_blocks(request=request, blocks=blocks, num_cached_blocks=j, num_full_blocks=j + 1,
 +                                   block_size=bs, kv_cache_group_id=manager.kv_cache_group_id)
 +            _vp_rr_count("xb-cached", manager.kv_cache_group_id, h, request)
 +
-@@ -230,0 +392,2 @@
+@@ -230,0 +402,2 @@
 +        if _VP_RR:  # [VP-RR] the group table, once per manager
 +            _vp_rr_log("group %d: %s, block size %d", kv_cache_group_id, type(self).__name__, self.block_size)
-@@ -1018,0 +1182,6 @@
+@@ -1018,0 +1192,6 @@
 +
 +
 +    def cache_blocks_on_free(self, request: Request) -> None:
 +        # [VP-RR] the reply's partial block at g (exact type only: subclasses keep their own rules)
 +        if _VP_RR and type(self) is FullAttentionManager and self.block_size > self.block_pool.hash_block_size:
 +            _vp_rr_attn_publish(self, request)
-@@ -1369,0 +1539,12 @@
+@@ -1369,0 +1549,12 @@
 +    # [VP-PMU] (campaign 2, DECISIONS 2026-12-09 PMU-D): with
 +    # VP_PMU_DFLASH=1 this drafter group takes fine-grained (sub-block) prefix
 +    # hits, so --prefix-match-unit can be set with a DFlash drafter: the lookup
@@ -188,7 +198,7 @@
 +        os.environ.get("VP_PMU_DFLASH", "0") == "1"
 +    )
 +
-@@ -1466 +1647,70 @@
+@@ -1466 +1657,70 @@
 -        return max(num_required_blocks - num_held_blocks, 0)
 +        # [VP-PMU] one block of headroom for a partial-hit copy-on-write.
 +        cow = int(
@@ -260,7 +270,7 @@
 +        # [VP-XB] full drafter blocks filled in decode, below the hit points the next turn can use
 +        if self.enable_caching and _vp_xb_on():
 +            _vp_xb_publish(self, request)
-@@ -1489 +1739,7 @@
+@@ -1489 +1749,7 @@
 -        assert alignment_tokens % block_size == 0
 +        fine_grained = (
 +            cls.supports_fine_grained_hash_lookup
@@ -269,7 +279,7 @@
 +        )
 +        if not fine_grained:
 +            assert alignment_tokens % block_size == 0
-@@ -1498,0 +1755,8 @@
+@@ -1498,0 +1765,8 @@
 +        if fine_grained:
 +            # [VP-PMU] raw hash-granularity list; a block-size view for the
 +            # full-block scan below.
@@ -278,7 +288,7 @@
 +            block_hashes = BlockHashListWithBlockSize(
 +                fine_hashes, alignment_tokens, block_size
 +            )
-@@ -1513,0 +1778,31 @@
+@@ -1513,0 +1788,31 @@
 +        if fine_grained:
 +            # [VP-PMU] Extend into block `num_blocks` through its interior
 +            # boundaries, longest first. Below `first_block` the drafter reads
@@ -310,7 +320,7 @@
 +            for computed in computed_blocks:
 +                del computed[keep:]
 +            return computed_blocks, hit_length
-@@ -1932,0 +2228,12 @@
+@@ -1932,0 +2238,12 @@
 +        # [VP-RR] one spare state block past the running one (ReplaySSM keeps none): the commit writes the grid-position
 +        # state there. Capped at the worker's block-table width (cdiv(max_model_len, block_size), VP_RR_MAXLEN).
 +        self._vp_rr_on = bool(
@@ -323,13 +333,13 @@
 +        if _VP_RR:
 +            _vp_rr_log("Mamba group %d: spare block %s (block size %d, width %d)", self.kv_cache_group_id,
 +                       self._vp_rr_on, self.block_size, self._vp_rr_width)
-@@ -2266,0 +2574,2 @@
+@@ -2266,0 +2584,2 @@
 +            if self._vp_rr_on:  # [VP-RR] never past the worker's block-table width
 +                num_required_blocks = min(num_required_blocks, self._vp_rr_width)
-@@ -2344,0 +2654,2 @@
+@@ -2344,0 +2664,2 @@
 +            if self._vp_rr_on:  # [VP-RR] never past the worker's block-table width
 +                num_required_blocks = min(num_required_blocks, self._vp_rr_width)
-@@ -2574 +2885,33 @@
+@@ -2574 +2895,33 @@
 -        if self.keep_decode_resume_state:
 +        if self._vp_rr_on:  # [VP-RR] the spare block holds the state at g (written by the commit, vllm/vp_rr.py)
 +            g = _vp_rr_point(request, self.block_pool.hash_block_size, self.block_size)
