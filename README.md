@@ -35,13 +35,20 @@ Measured in December 2026 on one DGX Spark, with this repository's own `run.sh`.
 
 | Parallel requests | Code, per stream | Code, total | Prose, per stream | Prose, total |
 |---|---|---|---|---|
-| 1 | 316 tok/s | 316 tok/s | 185 tok/s | 185 tok/s |
-| 2 | 228 | 403 | 127 | 245 |
-| 4 | 157 | 606 | 100 | 381 |
-| 8 | 108 | 829 | 72 | 546 |
-| 12 | 95 | 978 | 64 | 725 |
+| 1 | 314 tok/s | 314 tok/s | 184 tok/s | 184 tok/s |
+| 2 | 227 | 438 | 126 | 244 |
+| 4 | 158 | 610 | 99 | 379 |
+| 8 | 109 | 817 | 72 | 541 |
+| 12 | 96 | 982 | 61 | 706 |
 
-Structured output (counting to 200), total: 389, 617, 1,074, 1,623 and 2,047 tok/s at 1, 2, 4, 8 and 12 requests; JSON: 216, 343, 546, 864 and 1,136. These short prompts at temperature 0 are a best case for speculative decoding; code decodes faster than prose because more drafted tokens are accepted.
+Structured output (counting to 200), total: 386, 673, 1,066, 1,644 and 2,019 tok/s at 1, 2, 4, 8 and 12 requests; JSON: 215, 362, 550, 866 and 1,114. Code decodes faster than prose because more drafted tokens are accepted.
+
+The bench has one prompt per kind of text, and these prompts are easy ones. One request at a time on 50 public prompts (thinking off, up to 400 tokens each) is closer to daily use:
+
+| Prompts | Temperature 0 | Temperature 1 (the checkpoint's default) |
+|---|---|---|
+| Chat, questions, documents, summaries (31, Spec-Bench) | 141 tok/s | 146 tok/s |
+| Code (19: HumanEval, MBPP, LiveCodeBench, edits) | 251 tok/s | 226 tok/s |
 
 ### Prompt reading
 
@@ -60,17 +67,17 @@ A short prompt's first token arrives in 60 ms. The first prompt of each new size
 
 ### Coding agents
 
-Five recorded coding-agent sessions (OpenCode and Pi), 38 requests and about 667,000 prompt tokens, replayed in order at temperature 1, one at a time:
+Five recorded coding-agent sessions (OpenCode and Pi), 38 requests and about 667,000 prompt tokens, replayed in order at temperature 1, one at a time, twice:
 
 | Measure | Value |
 |---|---|
-| Total time the agent waited | 117 s |
-| Of which, waiting for first tokens | 15.2 s |
-| Generation speed | 168 tok/s |
-| Prompt tokens served from the cache | 87 % |
-| Time per decode step (18 of these requests, temperature 0) | 19.0 ms, 3.5 tokens per step |
+| Total time the agent waited | 115 and 121 s |
+| Of which, waiting for first tokens | 15.7 and 20.0 s |
+| Generation speed | 172 and 171 tok/s |
+| Prompt tokens served from the cache | 87 and 82 % |
+| Time per decode step (18 of these requests, temperature 0) | 19.4 ms, 3.7 tokens per step |
 
-An agent sends its whole conversation again on every turn. The cache keeps the model's own last reply, so the next turn computes only what is new. Measured in a closed loop on the same sessions (turns of about 22,000 prompt tokens on average): first token in 138 ms, 437 tokens computed per turn. If a client rewrites the reply before sending it back, the turn falls back to an earlier cache entry.
+An agent sends its whole conversation again on every turn. The cache keeps the model's own last reply, so the next turn computes only what is new. Measured in a closed loop on the same sessions (turns of about 22,000 prompt tokens on average): first token in 138 ms, 437 tokens computed per turn. If a client rewrites the reply before sending it back, the turn falls back to an earlier cache entry, and when the reply crossed a cache page (1,344 tokens) that entry can lie far back. The replay sends the recorded replies, not the model's own, and in its second run one such turn read 35,000 tokens again, which is the 5 s between the two.
 
 Agents also repeat text they have already seen, such as file contents and paths. When the last tokens match an earlier place in the conversation, the serve can propose the text that followed there instead of the drafter's tokens, and it leaves out drafted tokens that are unlikely to be accepted. Both are explained in [PATCHES.md](PATCHES.md#copy-drafts-and-confidence-cutoff).
 

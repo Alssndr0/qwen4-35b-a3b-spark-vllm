@@ -171,7 +171,7 @@
    "path": "vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py",
    "kind": "edit",
    "in": "4da44961cbf751814360b36137a94366647aa3e0d4106d56f53407b3ab116f80",
-   "out": "ed8f4a531007818bf1c0904092fe1629a9d55483465dfe71be674808c45eec02",
+   "out": "c596c465f5c7c6285c1c7236aaf795c2f9a4956156c719660e7f1615ec8720eb",
    "diff": "files/edits/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py.diff"
   },
   {

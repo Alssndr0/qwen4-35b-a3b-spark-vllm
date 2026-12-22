@@ -75,6 +75,7 @@ Everything in their `recipe.yaml` (commit `a04ddda`) is kept: the same image, fl
 | `VP_COPY_MIN` | 5 | Copy drafts: when at least this many last tokens of a request occurred earlier in its own prompt or output, what followed them may be verified instead of the drafter's drafts ([Copy drafts and confidence cutoff](#copy-drafts-and-confidence-cutoff)) [CD]. |
 | `VP_CUT_TAU` | `0.09,4:0.15` | Confidence cutoff: drafts whose predicted chance of being reached and accepted is below 0.09 (0.15 from 4 running requests) are not verified [CC]. |
 | `MBX_DFLASH_DRAFT_SCALE` | 1.15 | The image's knob (theirs 1.0): the drafter's scores are multiplied by 1.15 before its drafts are drawn. Sharper drafts: more of them are accepted per step on code (+2 to +3 % tokens per second on public code prompts kept out of the tuning). The drafter only proposes; the target verifies every token, so outputs keep the target's distribution [DS]. |
+| `VP_DRAFT_PAIR`, `VP_DRAFT_TOP_P` | 0.85, 0.92 | The distribution drafts are drawn from, for requests with a temperature above 0 ([Draft distribution](#draft-distribution)). 1 and 1 turn both off [DTP]. |
 | `MBX_DEPTH_DEMOTE`, `MBX_DEPTH_CEIL` | `0,0`, `[4 -> 7, 8 -> 7]` | Theirs are `8,4` and `[4 -> 6, 8 -> 5]`. Their draft-length controller no longer shortens the blocks: it would count withdrawn drafts as rejections, and the cutoff decides per request and per step instead [CC]. |
 | `--enable-scale-out` | | Registers vLLM's token-in route `/inference/v1/generate`, which our cache probes used during tuning. Serving through `/v1` is unchanged. |
 
@@ -132,7 +133,7 @@ Relative to the image's `dist-packages`. Lines added and removed by our diff, no
 | `vllm/v1/worker/gpu/model_runner.py` | edit | +71, -4 | Calls the weight conversion once the drafter has loaded, installs the prefill items and the CuTeDSL disk cache [ST1], calls the draft policy (after the drafter, and around the forward for withdrawn rows) [CD, CC], decides per batch whether the compact path fits [CL], and launches the state bookkeeping on its own stream [SS]. |
 | `vllm/vp_cutedsl_cache.py` | new | | The CuTeDSL disk cache [ST1]: a port of `kernels/cutedsl_disk_cache.py` from [sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark](https://github.com/sfxnz/Qwen4-35B-A3B-FP8-vLLM-DGX-Spark) (MIT, notice kept in the file), switched on by `VP_CUTE_CACHE`. |
 | `vllm/vp_drafts.py` | new | | Copy drafts and the confidence cutoff: the match search, the fitted rule, the cut, and the stand-ins for withdrawn rows [CD, CC]. |
-| `vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py` | edit | +40, -3 | Keeps the drafter's candidate scores of the last step, which the copy rule reads [CD]. Two knobs that are off (`VP_DRAFT_PAIR`, `VP_DRAFT_TOP_P`) sharpen the distribution drafts are drawn from. |
+| `vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py` | edit | +40, -3 | Keeps the drafter's candidate scores of the last step, which the copy rule reads [CD]. For sampled requests, the draft distribution of [DTP]. |
 | `vllm/v1/worker/gpu/sample/sampler.py` | edit | +11, -5 | Marks the requests whose sampling needs only the best tokens [CL]; no copy of the logits when nobody reads it. |
 | `vllm/v1/worker/gpu/spec_decode/rejection_sampler.py` | edit | +27, -16 | Hands those batches to `vp_compact.py` [CL]. |
 | `vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py` | edit | +14, -2 | The resampling noise of a column is that of its token id, so a seed gives the same token with and without compact sampling [CL]. |
@@ -215,8 +216,9 @@ request with a seed gets the tokens the full path would give. With one request, 
 
 A batch in which a request asks for logprobs, a grammar, a thinking budget, penalties or any other logits processing, or has no
 top-k, takes the full path. Checked on 1,152 requests with the same logits, drafts and seeds (greedy, temperature 1 and 0.6, mixed),
-and inside a running server that computed both paths from the same hidden states (14,788 request steps of public code prompts at
-temperature 1): every accepted length, accepted token and next token equals the full path's.
+where every accepted length, accepted token and next token equals the full path's, and inside a running server that computed both
+paths from the same hidden states (public code prompts at temperature 1): 28,858 of 28,859 request steps give the same tokens. The one
+other is what the head's low-rank screen can do ([Weights](#weights)).
 
 ### Copy drafts and confidence cutoff
 
@@ -256,6 +258,17 @@ no measurable difference (time per token -0.9 %, 90 % interval -2.5 to +0.6).
 
 Set `VP_COPY_MIN=0` and `VP_CUT_TAU=0` to turn them off (then also restore `MBX_DEPTH_DEMOTE=8,4` and
 `MBX_DEPTH_CEIL=[4 -> 6, 8 -> 5]`).
+
+### Draft distribution
+
+At a temperature above 0 the drafter draws its tokens too, and a draft is most often accepted when it is drawn from a distribution
+close to the target's. Two settings bring it closer. The drafter's candidate head scores each token by itself and as the
+successor of the draft before it; the second score counts 85 % (`VP_DRAFT_PAIR`). And the drafts come from the smallest set of
+tokens that holds 92 % of the probability (`VP_DRAFT_TOP_P`): the target samples with a top-p too, so it would never accept
+most of the rest. Both values were picked on public code prompts by an exact estimate of the accepted length, and then measured on
+288 such prompts at temperature 1, 8 at a time, two boots each: 2.0 % more tokens per step (95 % interval 0.9 to 2.9), 1.6 % more
+tokens per second. Greedy requests keep the drafter's own scores: there the best single guess counts, and the full pair score
+guesses better.
 
 ## Prefill pacing: layer-sliced prefill (on by default)
 
@@ -333,12 +346,12 @@ Follow-up forwards shorter than 512 rows are not bit-reproducible run to run on 
 or without reuse (their sparse-attention sums are not sorted).
 
 **Draft side; the target's distribution stays exact:** the 5-bit drafter layers, the drafter's attention on the Triton
-kernel, the pruned draft vocabulary, the copy drafts and the confidence cutoff change only what is proposed. Every
+kernel, the pruned draft vocabulary, the draft distribution, the copy drafts and the confidence cutoff change only what is proposed. Every
 drafted token is still accepted or rejected against the target's own distribution. A copy is a fixed proposal, and the
 choice between copy and drafts never looks at the drafts that were drawn; a draft is withdrawn on the distributions up
 to its own position and the drafts before it, never on the draft itself, and the engine then draws that position from
-the full target. Checked by sampling on this recipe as it ships: of 16,798 tokens drawn with speculation at temperature 1, none
-falls outside top-k and top-p, and they come out in the proportions of the probabilities the server reports (chi-square p 0.15).
+the full target. Checked by sampling on this recipe as it ships: of 16,794 tokens drawn with speculation at temperature 1, none
+falls outside top-k and top-p, and they come out in the proportions of the probabilities the server reports (chi-square p 0.60).
 
 **Changes the target's numerics:** this recipe's weight files (`VP_WEIGHTS`) and the INT8 hyper-connection copies
 (`VP_W8_HC`). Measured against Qwen's own FP8 checkpoint on the stock image, teacher-forced on 181,160 positions of 153
